@@ -1,4 +1,8 @@
 ## Unreleased
+* Fix duplicate-UUID characteristic routing when BlueZ recreates wrappers.
+* Rediscover cached devices on repeat scans, support continuous scan updates, and filter service UUIDs before counting results.
+* Complete service discovery from BlueZ events and fail pending discovery on disconnect or removal.
+* Share device and characteristic subscriptions, preserve queued notifications on unchanged topology, and clean up removed BlueZ interfaces.
 * Share concurrent BlueZ initialization and retry after failure without duplicate listeners.
 
 ## 9.0.1

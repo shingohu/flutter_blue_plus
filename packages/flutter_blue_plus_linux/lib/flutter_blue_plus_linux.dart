@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:bluez/bluez.dart';
 import 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_interface.dart';
-import 'src/stream_utils.dart';
 
 extension on BlueZDevice {
   DeviceIdentifier get remoteId {
@@ -16,7 +15,8 @@ extension on BlueZGattCharacteristic {
     var idx = 0;
     for (final c in service.characteristics) {
       if (Guid.fromBytes(c.uuid.value) == target) {
-        if (identical(c, this)) return idx;
+        // BlueZ recreates wrappers; streams for the same cached object compare equal.
+        if (c.propertiesChanged == propertiesChanged) return idx;
         idx++;
       }
     }
@@ -40,21 +40,65 @@ final class _LinuxFoundCharacteristic {
   });
 }
 
+final class _LinuxDeviceState {
+  final BlueZDevice device;
+  final DeviceIdentifier remoteId;
+  final Stream<List<String>> propertyChanges;
+  final characteristicSubscriptions = <Stream<List<String>>, StreamSubscription<List<String>>>{};
+  late final StreamSubscription<List<String>> subscription;
+  bool discoveryPending = false;
+
+  _LinuxDeviceState(this.device)
+      : remoteId = device.remoteId,
+        propertyChanges = device.propertiesChanged;
+
+  // BlueZ recreates device wrappers.
+  // Their property-change streams compare equal for the same cached object.
+  bool matches(BlueZDevice other) => propertyChanges == other.propertiesChanged;
+}
+
 final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
   final BlueZClient _client;
 
   FlutterBluePlusLinux({BlueZClient? client}) : _client = client ?? BlueZClient();
+  final _deviceStates = <DeviceIdentifier, _LinuxDeviceState>{};
+
+  Stream<List<String>>? _adapterProperties;
+  StreamSubscription<List<String>>? _adapterSubscription;
+
+  final _scanResultCounts = <DeviceIdentifier, int>{};
+  BmScanSettings? _scanSettings;
 
   var _initialized = false;
   var _logLevel = LogLevel.none;
 
-  final _onCharacteristicReadController = StreamController<BmCharacteristicData>.broadcast();
+  final _onAdapterStateChangedController = StreamController<BmBluetoothAdapterState>.broadcast();
+  final _onBondStateChangedController = StreamController<BmBondStateResponse>.broadcast();
+  final _onConnectionStateChangedController = StreamController<BmConnectionStateResponse>.broadcast();
+  final _onNameChangedController = StreamController<BmNameChanged>.broadcast();
+  final _onServicesResetController = StreamController<BmBluetoothDevice>.broadcast();
+  final _onCharacteristicReceivedController = StreamController<BmCharacteristicData>.broadcast();
   final _onCharacteristicWrittenController = StreamController<BmCharacteristicData>.broadcast();
   final _onDescriptorReadController = StreamController<BmDescriptorData>.broadcast();
   final _onDescriptorWrittenController = StreamController<BmDescriptorData>.broadcast();
   final _onDiscoveredServicesController = StreamController<BmDiscoverServicesResult>.broadcast();
   final _onReadRssiController = StreamController<BmReadRssiResult>.broadcast();
+  final _onScanResponseController = StreamController<BmScanResponse>.broadcast();
   final _onTurnOnResponseController = StreamController<BmTurnOnResponse>.broadcast();
+
+  void _log(String message) {
+    FlutterBluePlusPlatform.log('[FBP-Linux] $message');
+  }
+
+  void _discoveryFailed(DeviceIdentifier remoteId, Object error) {
+    _onDiscoveredServicesController.add(BmDiscoverServicesResult(
+      remoteId: remoteId,
+      services: [],
+      success: false,
+      errorCode: 0,
+      errorString: error.toString(),
+    ));
+  }
 
   List<BlueZGattService> _matchingServices(BlueZDevice device, Guid serviceUuid) {
     return device.gattServices.where((service) => service.guid == serviceUuid).toList();
@@ -69,7 +113,7 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
     var idx = 0;
     for (final candidateService in services) {
       for (final characteristic in candidateService.characteristics) {
-        if (identical(characteristic, target)) {
+        if (characteristic.propertiesChanged == target.propertiesChanged) {
           return idx;
         }
         idx++;
@@ -115,97 +159,17 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
   @override
   Stream<BmBluetoothAdapterState> get onAdapterStateChanged {
-    return _client.adaptersChanged.where(
-      (adapters) {
-        return adapters.isNotEmpty;
-      },
-    ).switchMap(
-      (adapters) {
-        return adapters.first.propertiesChanged.where(
-          (properties) {
-            return properties.contains('Powered');
-          },
-        ).map(
-          (properties) {
-            return BmBluetoothAdapterState(
-              adapterState: adapters.first.powered ? BmAdapterStateEnum.on : BmAdapterStateEnum.off,
-            );
-          },
-        );
-      },
-    );
+    return _onAdapterStateChangedController.stream;
   }
 
   @override
   Stream<BmBondStateResponse> get onBondStateChanged {
-    return _client.devicesChanged.switchMap(
-      (devices) {
-        return mergeStreams(
-          devices.map(
-            (device) {
-              return device.propertiesChanged.where(
-                (properties) {
-                  return properties.contains('Paired');
-                },
-              ).map(
-                (properties) {
-                  return BmBondStateResponse(
-                    remoteId: device.remoteId,
-                    bondState: device.paired ? BmBondStateEnum.bonded : BmBondStateEnum.none,
-                    prevState: null,
-                  );
-                },
-              );
-            },
-          ),
-        );
-      },
-    );
+    return _onBondStateChangedController.stream;
   }
 
   @override
   Stream<BmCharacteristicData> get onCharacteristicReceived {
-    return _onCharacteristicReadController.stream.mergeWith([
-      _client.devicesChanged.switchMap(
-        (devices) {
-          final streams = <Stream<BmCharacteristicData>>[];
-
-          for (final device in devices) {
-            for (final service in device.gattServices) {
-              for (final characteristic in service.characteristics) {
-                streams.add(
-                  characteristic.propertiesChanged.where(
-                    (properties) {
-                      return properties.contains('Value');
-                    },
-                  ).map(
-                    (properties) {
-                      return BmCharacteristicData(
-                        remoteId: device.remoteId,
-                        primaryServiceUuid: null,
-                        serviceUuid: Guid.fromBytes(
-                          service.uuid.value,
-                        ),
-                        characteristicUuid: Guid.fromBytes(
-                          characteristic.uuid.value,
-                        ),
-                        instanceId: _instanceId(device, service, characteristic),
-                        value: characteristic.value,
-                        success: true,
-                        errorCode: 0,
-                        errorString: '',
-                      );
-                    },
-                  ),
-                );
-              }
-            }
-          }
-
-          return mergeStreams(streams);
-        },
-      ),
-    ]);
+    return _onCharacteristicReceivedController.stream;
   }
 
   @override
@@ -215,31 +179,7 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
   @override
   Stream<BmConnectionStateResponse> get onConnectionStateChanged {
-    return _client.devicesChanged.switchMap(
-      (devices) {
-        return mergeStreams(
-          devices.map(
-            (device) {
-              return device.propertiesChanged.where(
-                (properties) {
-                  return properties.contains('Connected');
-                },
-              ).map(
-                (properties) {
-                  return BmConnectionStateResponse(
-                    remoteId: device.remoteId,
-                    connectionState:
-                        device.connected ? BmConnectionStateEnum.connected : BmConnectionStateEnum.disconnected,
-                    disconnectReasonCode: null,
-                    disconnectReasonString: null,
-                  );
-                },
-              );
-            },
-          ),
-        );
-      },
-    );
+    return _onConnectionStateChangedController.stream;
   }
 
   @override
@@ -264,28 +204,7 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
   @override
   Stream<BmNameChanged> get onNameChanged {
-    return _client.devicesChanged.switchMap(
-      (devices) {
-        return mergeStreams(
-          devices.map(
-            (device) {
-              return device.propertiesChanged.where(
-                (properties) {
-                  return properties.contains('Name');
-                },
-              ).map(
-                (properties) {
-                  return BmNameChanged(
-                    remoteId: device.remoteId,
-                    name: device.name,
-                  );
-                },
-              );
-            },
-          ),
-        );
-      },
-    );
+    return _onNameChangedController.stream;
   }
 
   @override
@@ -295,67 +214,12 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
   @override
   Stream<BmScanResponse> get onScanResponse {
-    return _client.deviceAdded.map(
-      (device) {
-        return BmScanResponse(
-          advertisements: [
-            BmScanAdvertisement(
-              remoteId: device.remoteId,
-              platformName: device.name,
-              advName: null,
-              connectable: true,
-              txPowerLevel: device.txPower,
-              appearance: device.appearance,
-              manufacturerData: device.manufacturerData.map(
-                (id, value) {
-                  return MapEntry(id.id, value);
-                },
-              ),
-              serviceData: device.serviceData.map(
-                (uuid, value) {
-                  return MapEntry(Guid.fromBytes(uuid.value), value);
-                },
-              ),
-              serviceUuids: device.uuids.map(
-                (uuid) {
-                  return Guid.fromBytes(uuid.value);
-                },
-              ).toList(),
-              rssi: device.rssi,
-            ),
-          ],
-          success: true,
-          errorCode: 0,
-          errorString: '',
-        );
-      },
-    );
+    return _onScanResponseController.stream;
   }
 
   @override
   Stream<BmBluetoothDevice> get onServicesReset {
-    return _client.devicesChanged.switchMap(
-      (devices) {
-        return mergeStreams(
-          devices.map(
-            (device) {
-              return device.propertiesChanged.where(
-                (properties) {
-                  return properties.contains('UUIDs');
-                },
-              ).map(
-                (properties) {
-                  return BmBluetoothDevice(
-                    remoteId: device.remoteId,
-                    platformName: device.name,
-                  );
-                },
-              );
-            },
-          ),
-        );
-      },
-    );
+    return _onServicesResetController.stream;
   }
 
   @override
@@ -414,119 +278,303 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
     return true;
   }
 
+  // BlueZ currently does not emit errors on these streams.
+  // This handler is added as a precaution.
+  void _onStreamError(Object error) {
+    _log('BlueZ stream error: $error');
+  }
+
+  void _onAdapterPropertiesChanged(BlueZAdapter adapter, List<String> changed) {
+    if (changed.contains('Powered')) {
+      _onAdapterStateChangedController.add(BmBluetoothAdapterState(
+        adapterState: adapter.powered ? BmAdapterStateEnum.on : BmAdapterStateEnum.off,
+      ));
+    }
+  }
+
+  void _onAdaptersChanged([BlueZAdapter? _]) {
+    final adapter = _client.adapters.firstOrNull;
+    final properties = adapter?.propertiesChanged;
+    if (properties == _adapterProperties) return;
+    unawaited(_adapterSubscription?.cancel());
+    _adapterProperties = properties;
+    _adapterSubscription = properties?.listen((changed) {
+      if (properties == _adapterProperties) _onAdapterPropertiesChanged(adapter!, changed);
+    }, onError: _onStreamError);
+  }
+
+  void _onCharacteristicPropertiesChanged(
+    _LinuxDeviceState state,
+    BlueZGattService service,
+    BlueZGattCharacteristic characteristic,
+    List<String> changed,
+  ) {
+    if (!identical(_deviceStates[state.remoteId], state) || !state.device.connected || !state.device.servicesResolved) {
+      return;
+    }
+    if (_logLevel == LogLevel.verbose) {
+      _log(
+        'device ${state.remoteId} service ${service.uuid} '
+        'characteristic ${characteristic.uuid} properties changed $changed',
+      );
+    }
+    if (changed.contains('Value')) {
+      _onCharacteristicReceivedController.add(BmCharacteristicData(
+        remoteId: state.remoteId,
+        primaryServiceUuid: null,
+        serviceUuid: service.guid,
+        characteristicUuid: Guid.fromBytes(characteristic.uuid.value),
+        instanceId: _instanceId(state.device, service, characteristic),
+        value: characteristic.value,
+        success: true,
+        errorCode: 0,
+        errorString: '',
+      ));
+    }
+  }
+
+  void _listenToCharacteristics(_LinuxDeviceState state) {
+    final activeStreams = <Stream<List<String>>>{};
+    if (state.device.connected && state.device.servicesResolved) {
+      for (final service in state.device.gattServices) {
+        for (final characteristic in service.characteristics) {
+          final stream = characteristic.propertiesChanged;
+          activeStreams.add(stream);
+          // Keep unchanged subscriptions so topology updates cannot drop queued notifications.
+          if (state.characteristicSubscriptions.containsKey(stream)) continue;
+          late final StreamSubscription<List<String>> subscription;
+          subscription = stream.listen((changed) {
+            if (identical(state.characteristicSubscriptions[stream], subscription)) {
+              _onCharacteristicPropertiesChanged(state, service, characteristic, changed);
+            }
+          }, onError: _onStreamError);
+          state.characteristicSubscriptions[stream] = subscription;
+        }
+      }
+    }
+    for (final stream in state.characteristicSubscriptions.keys.toList()) {
+      if (!activeStreams.contains(stream)) {
+        unawaited(state.characteristicSubscriptions.remove(stream)!.cancel());
+      }
+    }
+  }
+
+  void _publishScanResult(BlueZDevice device) {
+    final settings = _scanSettings;
+    if (settings == null) return;
+    final remoteId = device.remoteId;
+    final count = _scanResultCounts[remoteId] ?? 0;
+    if (count > 0 && !settings.continuousUpdates) return;
+
+    // BlueZ merges discovery filters across clients; filter before counting results.
+    final serviceUuids = device.uuids.map((uuid) => Guid.fromBytes(uuid.value)).toList();
+    if (settings.withServices.isNotEmpty && !serviceUuids.any(settings.withServices.contains)) return;
+    _scanResultCounts[remoteId] = count + 1;
+    if (settings.continuousUpdates && count % settings.continuousDivisor != 0) return;
+
+    _onScanResponseController.add(BmScanResponse(
+      advertisements: [
+        BmScanAdvertisement(
+          remoteId: remoteId,
+          platformName: device.name,
+          advName: null,
+          connectable: true,
+          txPowerLevel: device.txPower,
+          appearance: device.appearance,
+          manufacturerData: device.manufacturerData.map((id, value) => MapEntry(id.id, value)),
+          serviceData: device.serviceData.map((uuid, value) => MapEntry(Guid.fromBytes(uuid.value), value)),
+          serviceUuids: serviceUuids,
+          rssi: device.rssi,
+        ),
+      ],
+      success: true,
+      errorCode: 0,
+      errorString: '',
+    ));
+  }
+
+  void _onDevicePropertiesChanged(_LinuxDeviceState state, List<String> changed) {
+    if (!identical(_deviceStates[state.remoteId], state)) return;
+    final device = state.device;
+    if (_logLevel == LogLevel.verbose) {
+      _log('device ${state.remoteId} properties changed $changed');
+    }
+    if ((changed.contains('RSSI') && device.rssi != 0) ||
+        changed.contains('ManufacturerData') ||
+        changed.contains('ServiceData') ||
+        changed.contains('AdvertisingData')) {
+      _publishScanResult(device);
+    }
+    if (changed.contains('Connected')) {
+      _onConnectionStateChangedController.add(BmConnectionStateResponse(
+        remoteId: state.remoteId,
+        connectionState: device.connected ? BmConnectionStateEnum.connected : BmConnectionStateEnum.disconnected,
+        disconnectReasonCode: null,
+        disconnectReasonString: null,
+      ));
+    }
+    if (changed.contains('Paired')) {
+      _onBondStateChangedController.add(BmBondStateResponse(
+        remoteId: state.remoteId,
+        bondState: device.paired ? BmBondStateEnum.bonded : BmBondStateEnum.none,
+        prevState: null,
+      ));
+    }
+    if (changed.contains('Name')) {
+      _onNameChangedController.add(BmNameChanged(remoteId: state.remoteId, name: device.name));
+    }
+    if (changed.contains('UUIDs')) {
+      _onServicesResetController.add(BmBluetoothDevice(remoteId: state.remoteId, platformName: device.name));
+    }
+    if (changed.contains('Connected') || changed.contains('ServicesResolved') || changed.contains('UUIDs')) {
+      _listenToCharacteristics(state);
+    }
+    if (changed.contains('Connected') || changed.contains('ServicesResolved')) {
+      _publishServicesIfReady(state);
+    }
+  }
+
+  void _onDeviceRemoved(BlueZDevice _) {
+    // Removed wrappers may already have lost their Device1 interface and address.
+    final active = _client.devices.map((device) => device.propertiesChanged).toSet();
+    for (final state in _deviceStates.values.toList()) {
+      if (!active.contains(state.propertyChanges)) {
+        unawaited(_removeDeviceState(state, StateError('device removed')));
+      }
+    }
+  }
+
+  Future<void> _removeDeviceState(_LinuxDeviceState state, Object error) async {
+    _deviceStates.remove(state.remoteId);
+    if (_logLevel == LogLevel.verbose) _log('device ${state.remoteId} removed');
+    _failPendingDiscovery(state, error);
+    final subscriptions = state.characteristicSubscriptions.values.toList();
+    state.characteristicSubscriptions.clear();
+    await Future.wait([
+      state.subscription.cancel(),
+      ...subscriptions.map((subscription) => subscription.cancel()),
+    ]);
+  }
+
+  void _onDeviceAdded(BlueZDevice device) {
+    if (device.address.isEmpty ||
+        !_client.devices.any((current) => current.propertiesChanged == device.propertiesChanged)) {
+      return;
+    }
+    final previous = _deviceStates[device.remoteId];
+    if (previous != null && previous.matches(device)) return;
+    if (previous != null) {
+      unawaited(_removeDeviceState(previous, StateError('device replaced')));
+    }
+    final state = _LinuxDeviceState(device);
+    _deviceStates[state.remoteId] = state;
+    if (_logLevel == LogLevel.verbose) _log('device ${state.remoteId} added');
+    state.subscription = state.propertyChanges.listen(
+      (changed) => _onDevicePropertiesChanged(state, changed),
+      onError: _onStreamError,
+    );
+    _listenToCharacteristics(state);
+    _publishScanResult(device);
+  }
+
+  BmDiscoverServicesResult _discoveryResult(BlueZDevice device) {
+    return BmDiscoverServicesResult(
+      remoteId: device.remoteId,
+      services: device.gattServices.map(
+        (service) {
+          return BmBluetoothService(
+            primaryServiceUuid: null,
+            serviceUuid: Guid.fromBytes(service.uuid.value),
+            remoteId: device.remoteId,
+            characteristics: service.characteristics.map(
+              (characteristic) {
+                return BmBluetoothCharacteristic(
+                  remoteId: device.remoteId,
+                  primaryServiceUuid: null,
+                  serviceUuid: Guid.fromBytes(service.uuid.value),
+                  characteristicUuid: Guid.fromBytes(characteristic.uuid.value),
+                  instanceId: _instanceId(device, service, characteristic),
+                  descriptors: characteristic.descriptors.map(
+                    (descriptor) {
+                      return BmBluetoothDescriptor(
+                        remoteId: device.remoteId,
+                        primaryServiceUuid: null,
+                        serviceUuid: Guid.fromBytes(service.uuid.value),
+                        characteristicUuid: Guid.fromBytes(characteristic.uuid.value),
+                        instanceId: _instanceId(device, service, characteristic),
+                        descriptorUuid: Guid.fromBytes(descriptor.uuid.value),
+                      );
+                    },
+                  ).toList(),
+                  properties: BmCharacteristicProperties(
+                    broadcast: characteristic.flags.contains(BlueZGattCharacteristicFlag.broadcast),
+                    read: characteristic.flags.contains(BlueZGattCharacteristicFlag.read),
+                    writeWithoutResponse:
+                        characteristic.flags.contains(BlueZGattCharacteristicFlag.writeWithoutResponse),
+                    write: characteristic.flags.contains(BlueZGattCharacteristicFlag.write),
+                    notify: characteristic.flags.contains(BlueZGattCharacteristicFlag.notify),
+                    indicate: characteristic.flags.contains(BlueZGattCharacteristicFlag.indicate),
+                    authenticatedSignedWrites:
+                        characteristic.flags.contains(BlueZGattCharacteristicFlag.authenticatedSignedWrites),
+                    extendedProperties: characteristic.flags.contains(BlueZGattCharacteristicFlag.extendedProperties),
+                    notifyEncryptionRequired: false,
+                    indicateEncryptionRequired: false,
+                  ),
+                );
+              },
+            ).toList(),
+          );
+        },
+      ).toList(),
+      success: true,
+      errorCode: 0,
+      errorString: '',
+    );
+  }
+
+  void _failPendingDiscovery(_LinuxDeviceState state, Object error) {
+    if (!state.discoveryPending) return;
+    state.discoveryPending = false;
+    _discoveryFailed(state.remoteId, error);
+  }
+
+  void _publishServicesIfReady(_LinuxDeviceState state) {
+    if (!state.discoveryPending) return;
+    final device = state.device;
+    if (!device.connected) {
+      _failPendingDiscovery(state, StateError('device disconnected'));
+      return;
+    }
+    if (!identical(_deviceStates[state.remoteId], state) || !_client.devices.any(state.matches)) {
+      _failPendingDiscovery(state, StateError('device removed or replaced'));
+      return;
+    }
+    if (!device.servicesResolved) return;
+
+    state.discoveryPending = false;
+    try {
+      _onDiscoveredServicesController.add(_discoveryResult(device));
+    } catch (e) {
+      _discoveryFailed(state.remoteId, e);
+    }
+  }
+
   @override
-  Future<bool> discoverServices(
-    BmDiscoverServicesRequest request,
-  ) async {
+  Future<bool> discoverServices(BmDiscoverServicesRequest request) async {
     try {
       await _initFlutterBluePlus();
-
-      final device = _client.devices.singleWhere(
-        (device) {
-          return device.remoteId == request.remoteId;
-        },
-      );
-
-      // Ensure BlueZ has completed service discovery before returning results
-      while (!device.servicesResolved) {
-        await Future.delayed(const Duration(milliseconds: 100));
-      }
-
-      _onDiscoveredServicesController.add(
-        BmDiscoverServicesResult(
-          remoteId: device.remoteId,
-          services: device.gattServices.map(
-            (service) {
-              return BmBluetoothService(
-                primaryServiceUuid: null,
-                serviceUuid: Guid.fromBytes(
-                  service.uuid.value,
-                ),
-                remoteId: device.remoteId,
-                characteristics: service.characteristics.map(
-                  (characteristic) {
-                    return BmBluetoothCharacteristic(
-                      remoteId: device.remoteId,
-                      primaryServiceUuid: null,
-                      serviceUuid: Guid.fromBytes(
-                        service.uuid.value,
-                      ),
-                      characteristicUuid: Guid.fromBytes(
-                        characteristic.uuid.value,
-                      ),
-                      instanceId: _instanceId(device, service, characteristic),
-                      descriptors: characteristic.descriptors.map(
-                        (descriptor) {
-                          return BmBluetoothDescriptor(
-                            remoteId: device.remoteId,
-                            primaryServiceUuid: null,
-                            serviceUuid: Guid.fromBytes(
-                              service.uuid.value,
-                            ),
-                            characteristicUuid: Guid.fromBytes(
-                              characteristic.uuid.value,
-                            ),
-                            instanceId: _instanceId(device, service, characteristic),
-                            descriptorUuid: Guid.fromBytes(
-                              descriptor.uuid.value,
-                            ),
-                          );
-                        },
-                      ).toList(),
-                      properties: BmCharacteristicProperties(
-                        broadcast: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.broadcast,
-                        ),
-                        read: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.read,
-                        ),
-                        writeWithoutResponse: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.writeWithoutResponse,
-                        ),
-                        write: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.write,
-                        ),
-                        notify: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.notify,
-                        ),
-                        indicate: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.indicate,
-                        ),
-                        authenticatedSignedWrites: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.authenticatedSignedWrites,
-                        ),
-                        extendedProperties: characteristic.flags.contains(
-                          BlueZGattCharacteristicFlag.extendedProperties,
-                        ),
-                        notifyEncryptionRequired: false,
-                        indicateEncryptionRequired: false,
-                      ),
-                    );
-                  },
-                ).toList(),
-              );
-            },
-          ).toList(),
-          success: true,
-          errorCode: 0,
-          errorString: '',
-        ),
-      );
-
-      return true;
     } catch (e) {
-      _onDiscoveredServicesController.add(
-        BmDiscoverServicesResult(
-          remoteId: request.remoteId,
-          services: [],
-          success: false,
-          errorCode: 0,
-          errorString: '',
-        ),
-      );
-
+      _discoveryFailed(request.remoteId, e);
       return false;
     }
+    final state = _deviceStates[request.remoteId];
+    if (state == null) {
+      _discoveryFailed(request.remoteId, StateError('device is not available'));
+      return false;
+    }
+    state.discoveryPending = true;
+    _publishServicesIfReady(state);
+    return true;
   }
 
   @override
@@ -647,7 +695,7 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
       final value = await characteristic.readValue();
 
-      _onCharacteristicReadController.add(
+      _onCharacteristicReceivedController.add(
         BmCharacteristicData(
           remoteId: device.remoteId,
           primaryServiceUuid: null,
@@ -667,7 +715,7 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
       return true;
     } catch (e) {
-      _onCharacteristicReadController.add(
+      _onCharacteristicReceivedController.add(
         BmCharacteristicData(
           remoteId: request.remoteId,
           primaryServiceUuid: null,
@@ -859,9 +907,18 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
           return uuid.str128;
         },
       ).toList(),
+      duplicateData: request.continuousUpdates ? true : null,
     );
 
-    await adapter.startDiscovery();
+    _scanResultCounts.clear();
+    _scanSettings = request;
+    try {
+      await adapter.startDiscovery();
+    } catch (_) {
+      _scanSettings = null;
+      _scanResultCounts.clear();
+      rethrow;
+    }
 
     return true;
   }
@@ -870,6 +927,8 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
   Future<bool> stopScan(
     BmStopScanRequest request,
   ) async {
+    _scanSettings = null;
+    _scanResultCounts.clear();
     await _initFlutterBluePlus();
 
     final adapter = _client.adapters.firstOrNull;
@@ -1090,79 +1149,15 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
 
     await _client.connect();
 
-    // Only mark initialized after a successful connect. Setting it first
-    // would permanently skip re-init after a failed connect (e.g. BlueZ
-    // unavailable), leaving every subsequent call failing forever.
+    _client.deviceAdded.listen(_onDeviceAdded, onError: _onStreamError);
+    _client.deviceRemoved.listen(_onDeviceRemoved, onError: _onStreamError);
+    for (final device in _client.devices) {
+      _onDeviceAdded(device);
+    }
+
+    _client.adapterAdded.listen(_onAdaptersChanged, onError: _onStreamError);
+    _client.adapterRemoved.listen(_onAdaptersChanged, onError: _onStreamError);
+    _onAdaptersChanged();
     _initialized = true;
-
-    _client.devicesChanged.switchMap(
-      (devices) {
-        if (_logLevel == LogLevel.verbose) {
-          FlutterBluePlusPlatform.log(
-            '[FBP-Linux] devices changed ${devices.map((device) => device.remoteId).toList()}',
-          );
-        }
-
-        return mergeStreams(
-          devices.map(
-            (device) {
-              return device.propertiesChanged.switchMap(
-                (properties) {
-                  if (_logLevel == LogLevel.verbose) {
-                    FlutterBluePlusPlatform.log(
-                      '[FBP-Linux] device ${device.remoteId} properties changed $properties',
-                    );
-                  }
-
-                  final streams = <Stream<void>>[];
-
-                  for (final service in device.gattServices) {
-                    for (final characteristic in service.characteristics) {
-                      streams.add(
-                        characteristic.propertiesChanged.map(
-                          (properties) {
-                            if (_logLevel == LogLevel.verbose) {
-                              FlutterBluePlusPlatform.log(
-                                '[FBP-Linux] device ${device.remoteId} service ${service.uuid} characteristic ${characteristic.uuid} properties changed $properties',
-                              );
-                            }
-                          },
-                        ),
-                      );
-                    }
-                  }
-
-                  return mergeStreams(streams);
-                },
-              );
-            },
-          ),
-        );
-      },
-    ).listen(null);
-  }
-}
-
-extension on BlueZClient {
-  Stream<List<BlueZAdapter>> get adaptersChanged {
-    return mergeStreams([
-      adapterAdded,
-      adapterRemoved,
-    ]).map(
-      (adapter) {
-        return adapters;
-      },
-    ).startWith(adapters);
-  }
-
-  Stream<List<BlueZDevice>> get devicesChanged {
-    return mergeStreams([
-      deviceAdded,
-      deviceRemoved,
-    ]).map(
-      (device) {
-        return devices;
-      },
-    ).startWith(devices);
   }
 }
