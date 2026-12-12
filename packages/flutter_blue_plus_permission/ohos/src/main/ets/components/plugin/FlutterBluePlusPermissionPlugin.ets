@@ -9,13 +9,14 @@ import {
   AbilityPluginBinding
 } from '@ohos/flutter_ohos';
 import { access } from '@kit.ConnectivityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { abilityAccessCtrl, bundleManager, common, Context, Permissions } from '@kit.AbilityKit';
 
 /** FlutterBluePlusPermissionPlugin **/
 export default class FlutterBluePlusPermissionPlugin implements FlutterPlugin, MethodCallHandler,AbilityAware {
   private channel: MethodChannel | null = null;
   private context: Context | null = null;
+  private adapterEnableRequest: Promise<boolean> | undefined;
 
   constructor() {
   }
@@ -50,8 +51,7 @@ export default class FlutterBluePlusPermissionPlugin implements FlutterPlugin, M
       ///判断蓝牙适配器是否已开启
       result.success(this.isBluetoothAdapterEnable())
     } else if (call.method == "openBluetoothAdapter") {
-      ///打开蓝牙适配器
-      result.success(this.openBluetoothAdapter())
+      this.openBluetoothAdapter().then((enabled) => result.success(enabled));
     } else if (call.method == "checkPermission") {
       ///判断是否有权限
       result.success(this.checkPermission())
@@ -166,17 +166,63 @@ export default class FlutterBluePlusPermissionPlugin implements FlutterPlugin, M
     return false
   }
 
-  openBluetoothAdapter(): boolean {
-    try {
-      if (this.isBluetoothAdapterEnable()) {
-        return true
-      }
-      access.enableBluetooth()
-    } catch (err) {
-      console.error('errCode: ' + (err as BusinessError).code + ', errMessage: ' + (err as BusinessError).message);
+  openBluetoothAdapter(): Promise<boolean> {
+    if (this.adapterEnableRequest === undefined) {
+      this.adapterEnableRequest = this.enableBluetoothAndWait().finally(() => {
+        this.adapterEnableRequest = undefined;
+      });
     }
-    return this.isBluetoothAdapterEnable()
+    return this.adapterEnableRequest;
+  }
 
+  private async enableBluetoothAndWait(): Promise<boolean> {
+    try {
+      const state = access.getState();
+      if (state === access.BluetoothState.STATE_ON) {
+        return true;
+      }
+      if (state === access.BluetoothState.STATE_TURNING_ON) {
+        return await this.waitForBluetoothOn(10000);
+      }
+      if (deviceInfo.sdkApiVersion >= 20) {
+        await access.enableBluetoothAsync();
+        return await this.waitForBluetoothOn(10000);
+      }
+      // 旧版系统只能通过状态事件确认开启，超时后允许再次请求。
+      access.enableBluetooth();
+      return await this.waitForBluetoothOn(30000);
+    } catch (error) {
+      const err = error as BusinessError;
+      if (err.code !== 2900014) {
+        console.error(`Failed to enable Bluetooth. Code is ${err.code}, message is ${err.message}`);
+      }
+      return false;
+    }
+  }
+
+  private async waitForBluetoothOn(timeoutMs: number): Promise<boolean> {
+    let complete: ((enabled: boolean) => void) | undefined;
+    const ready = new Promise<boolean>((resolve) => {
+      complete = resolve;
+    });
+    const onStateChange = (state: access.BluetoothState): void => {
+      if (state === access.BluetoothState.STATE_ON) {
+        complete?.(true);
+      }
+    };
+    access.on('stateChange', onStateChange);
+    let timer = -1;
+    try {
+      // 订阅后回读，覆盖系统确认返回前已进入 STATE_ON 的情况。
+      if (access.getState() === access.BluetoothState.STATE_ON) {
+        return true;
+      }
+      timer = setTimeout(() => complete?.(false), timeoutMs);
+      return await ready;
+    } finally {
+      clearTimeout(timer);
+      access.off('stateChange', onStateChange);
+    }
   }
 
 
