@@ -8,7 +8,7 @@ import 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_
 
 final class FlutterBluePlusAndroid extends FlutterBluePlusPlatform implements BmPacketWriter, BmInlineTransport {
   late final _transport = BleTransport(_onCharacteristicReceivedController.add,
-      _onCharacteristicWrittenController.add, _methodCallHandler);
+      _onCharacteristicWrittenController.add, _methodCallHandler, legacyAndroidAbort: true);
 
   @override
   BleTransport? get inlineTransport =>

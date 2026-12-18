@@ -261,3 +261,20 @@ OHOS tests, an OHOS debug HAR, Android JVM callback tests, Darwin native
 tests, iOS syntax, host C++ dispatcher syntax and a Web release build.
 The test APK was removed after each run. Only Android used a physical
 peripheral, limited to service discovery and Device Name reads.
+
+## Interrupted single operations
+
+Android sends `[-1, "gattInterrupted", reason, 0]` when a lifecycle change
+interrupts an accepted single read or write. The reply can precede the
+connection event on the main thread. The public operation keeps its original
+deadline and lock until the connection or adapter event settles it, or the
+deadline expires. A service change alone does not imply disconnection.
+Android consumes a late callback for the interrupted target without emitting
+a second result. Engine shutdown, rejected submissions, actual GATT failures
+and burst cancellation remain separate. The earlier Android single-operation
+abort tuple is recognized only by the Android backend.
+
+The [interruption tests](../../packages/flutter_blue_plus/test/gatt_interruption_test.dart)
+exercise both reply formats, event ordering, queue isolation, service resets,
+adapter shutdown and reconnect. The [JVM probe](../../packages/flutter_blue_plus_android/test/run_callback_tests.py)
+also executes the native connection callback with a pending request.

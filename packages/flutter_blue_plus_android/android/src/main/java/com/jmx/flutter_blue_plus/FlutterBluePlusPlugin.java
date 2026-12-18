@@ -334,6 +334,7 @@ public class FlutterBluePlusPlugin implements
         final BasicMessageChannel.Reply<Object> reply;
         final int op;
         final boolean shortReply = shortReplies;
+        boolean interrupted;
         final List<byte[]> packets = new ArrayList<>();
         private static final int REFILL_THRESHOLD = 4;
         private BasicMessageChannel.Reply<Object> refill;
@@ -512,11 +513,27 @@ public class FlutterBluePlusPlugin implements
         }
     }
 
+    // Only a submitted single operation can lose its callback to a lifecycle
+    // change. The Dart operation already owns the disconnect/adapter listeners
+    // and deadline. Do not let this reply race them as a write failure.
+    private void interruptTransfer(BluetoothGatt gatt, String reason) {
+        Transfer t = transfers.get(gatt);
+        if (t == null) return;
+        if (t.op == 3) {
+            abortTransfer(gatt);
+        } else if (!t.interrupted) {
+            // Keep the target until its callback or final disconnect. Otherwise
+            // a late callback could escape through the legacy event path.
+            t.interrupted = true;
+            t.error("gattInterrupted", reason, 0);
+        }
+    }
+
     private void abortTransfer(BluetoothGatt gatt) {
         Transfer t = transfers.remove(gatt);
-        if (t != null) {
+        if (t != null && !t.interrupted) {
             t.releaseRefill(false);
-            t.error("transport", "GATT session ended", t.completed);
+            t.error("transport", t.op == 3 ? "GATT session ended" : "Engine stopped", t.completed);
         }
     }
 
@@ -527,6 +544,7 @@ public class FlutterBluePlusPlugin implements
         if (t == null || t.target != c || (t.op == 1) != read) return false;
         if (t.op != 3) {
             transfers.remove(gatt);
+            if (t.interrupted) return true;
             if (t.shortReply && status == BluetoothGatt.GATT_SUCCESS) {
                 // The messenger correlates this reply. Dart already owns the
                 // exact write snapshot, including for writes without response.
@@ -1091,8 +1109,8 @@ public class FlutterBluePlusPlugin implements
                     mAutoConnected.remove(remoteId);
 
                     // disconnect
-                    abortTransfer(gatt);
                     gatt.disconnect();
+                    interruptTransfer(gatt, "Local disconnect");
 
                     // was connecting?
                     if (mCurrentlyConnectingDevices.get(remoteId) != null) {
@@ -2646,7 +2664,8 @@ public class FlutterBluePlusPlugin implements
                     // remove from connected devices
                     lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
-                    abortTransfer(gatt);
+                    interruptTransfer(gatt, "Disconnected");
+                    transfers.remove(gatt);
                     mConnectedDevices.remove(remoteId);
 
                     // remove from currently connecting devices
@@ -2719,7 +2738,7 @@ public class FlutterBluePlusPlugin implements
             runWithCurrentGatt(gatt, () -> {
                 lastTargets.remove(gatt);
                 mInstanceIds.remove(gatt);
-                abortTransfer(gatt);
+                interruptTransfer(gatt, "Services changed");
             });
         }
 
@@ -2740,7 +2759,7 @@ public class FlutterBluePlusPlugin implements
                     if (characteristicUuid.equals("2a05")) {
                         lastTargets.remove(gatt);
                         mInstanceIds.remove(gatt);
-                        abortTransfer(gatt);
+                        interruptTransfer(gatt, "Services changed");
                         HashMap<String, Object> response = bmBluetoothDevice(gatt.getDevice());
                         invokeMethodUIThread("OnServicesReset", response, gatt);
                     }

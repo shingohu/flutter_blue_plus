@@ -169,6 +169,8 @@ class BluetoothCharacteristic {
 
       // set return value
       responseValue = response.value;
+    } on BmGattInterrupted {
+      await scope._interrupted.future;
     } finally {
       await scope.close();
       mtx.give();
@@ -209,6 +211,8 @@ class BluetoothCharacteristic {
     final scope = _OperationScope(device, "writeCharacteristic", timeout);
     try {
       await _writeLocked(scope, value, withoutResponse, allowLongWrite);
+    } on BmGattInterrupted {
+      await scope._interrupted.future;
     } finally {
       await scope.close();
       mtx.give();

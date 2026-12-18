@@ -5,6 +5,13 @@ import 'package:flutter/services.dart';
 
 import 'flutter_blue_plus_platform_interface.dart';
 
+/// A submitted single request lost its GATT callback. The public operation
+/// must still be settled by its existing lifecycle listeners or deadline.
+final class BmGattInterrupted extends PlatformException {
+  BmGattInterrupted._(String code, String message)
+      : super(code: code, message: message, details: 0);
+}
+
 /// Optional extension. Null means unsupported *before* any write was submitted.
 abstract interface class BmPacketWriter {
   BmPacketTransfer? writePackets(BmWriteCharacteristicRequest target,
@@ -69,6 +76,7 @@ final class BleTransport {
   final void Function(BmCharacteristicData) written;
   final Future<void> Function(MethodCall) control;
   final String writeSuccess;
+  final bool _legacyAndroidAbort;
   bool _shortReplies = false;
   bool _compact = false;
   // The FIFO and the native tables are bounded. Only identity metadata is
@@ -86,7 +94,8 @@ final class BleTransport {
   final _pending = <String, Object>{};
 
   BleTransport(this.received, this.written, this.control,
-      {this.writeSuccess = 'GATT_SUCCESS'});
+      {this.writeSuccess = 'GATT_SUCCESS', bool legacyAndroidAbort = false})
+      : _legacyAndroidAbort = legacyAndroidAbort;
 
   Future<void> start() async {
     channel.setMessageHandler(_event);
@@ -278,7 +287,24 @@ final class BleTransport {
     return slot == null ? frame : [9, slot, frame];
   }
 
-  static PlatformException _error(Object? reply) {
+  PlatformException _error(Object? reply,
+      {bool single = false, bool stale = false}) {
+    // A service reset can retire the slot before its abort arrives. Only an
+    // explicit interruption of a single request can wait for lifecycle events.
+    // Older Android data.v1 builds used the exact transport tuple below.
+    if (reply case [-1, final String code, final String message, 0]
+        when single) {
+      if (code == 'gattInterrupted' ||
+          (_legacyAndroidAbort &&
+              code == 'transport' &&
+              message == 'GATT session ended')) {
+        return BmGattInterrupted._(code, message);
+      }
+    }
+    if (stale) {
+      return PlatformException(
+          code: 'transport', message: 'GATT session changed');
+    }
     if (reply is List && reply.length == 4 && reply[0] == -1) {
       return PlatformException(
           code: reply[1], message: reply[2], details: reply[3]);
@@ -301,8 +327,7 @@ final class BleTransport {
       final frame = _frame(t, write, burst);
       final reply = await channel.send(frame);
       if (!identical(_pending[remote], token)) {
-        throw PlatformException(
-            code: 'transport', message: 'GATT session changed');
+        throw _error(reply, single: burst == null, stale: true);
       }
       if (_shortReplies && burst == null) {
         if (write == null && reply is Uint8List) return reply;
@@ -321,7 +346,7 @@ final class BleTransport {
           ? (!_shortReplies && reply is bool) ||
               reply is List && reply.length == 4 && reply[0] == 0
           : reply is List && reply.length == 4 && reply[0] == 3;
-      if (!valid) throw _error(reply);
+      if (!valid) throw _error(reply, single: burst == null);
       return reply;
     } catch (_) {
       if (identical(_pending[remote], token)) _dropSlot(t);
