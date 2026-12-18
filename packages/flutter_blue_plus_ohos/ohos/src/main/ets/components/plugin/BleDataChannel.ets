@@ -23,6 +23,8 @@ export default class BleDataChannel {
   private data: BasicMessageChannel<Object>;
   private enabled: boolean = false;
   private streaming: boolean = false;
+  private compact: boolean = false;
+  private targets: Map<number, Object[]> = new Map();
   private plugin: FlutterBluePlusOhosPlugin;
 
   constructor(binding: FlutterPluginBinding, plugin: FlutterBluePlusOhosPlugin) {
@@ -34,7 +36,9 @@ export default class BleDataChannel {
     this.data.setMessageHandler(this);
   }
 
-  reset(streaming: boolean = false): void {
+  reset(streaming: boolean = false, compact: boolean = false): void {
+    this.targets.clear();
+    this.compact = compact;
     this.enabled = false;
     this.streaming = streaming;
   }
@@ -61,13 +65,43 @@ export default class BleDataChannel {
     }
   }
 
+  private expandPacket(message: Object): Object[] {
+    if (message instanceof Uint8Array) {
+      if (message.length < 2) return [];
+      const t = this.targets.get(message[1]);
+      if (!t) return [];
+      if (message[0] === 1 && message.length === 2) return [1, t[0], t[1], t[2], t[3], t[4]];
+      if (message[0] !== 2 || message.length < 3 || message.length > 515 || message[2] > 2) return [];
+      return [2, t[0], t[1], t[2], t[3], t[4], message[2] & 1, message[2] >> 1, message.subarray(3)];
+    }
+    const f = message as Object[];
+    if (f[0] === 9 && f.length === 3) {
+      const full = f[2] as Object[];
+      const op = full[0] as number;
+      const slot = f[1] as number;
+      if (slot < 0 || slot > 255 || op < 1 || op > 3 || full.length !== (op === 1 ? 6 : 9)) return [];
+      this.targets.set(slot, full.slice(1, 6));
+      return full;
+    }
+    if (f[0] === 3 && f.length === 5) {
+      const t = this.targets.get(f[1] as number);
+      if (!t) return [];
+      return [3, t[0], t[1], t[2], t[3], t[4], f[2], f[3], f[4]];
+    }
+    return f;
+  }
+
   onMessage(message: Object, reply: Reply<Object>): void {
     if (message === 0) {
       this.enabled = true;
-      reply.reply(this.streaming ? 7 : 3);
+      reply.reply(this.compact ? 15 : this.streaming ? 7 : 3);
       return;
     }
-    const frame = message as Object[];
+    const frame = this.compact ? this.expandPacket(message) : message as Object[];
+    if (frame.length < 3) {
+      reply.reply([-1, 'transport', 'Invalid compact packet', null]);
+      return;
+    }
     const op = frame[0] as number;
     const remote = frame[1] as string;
     const result = new DataResult(reply);

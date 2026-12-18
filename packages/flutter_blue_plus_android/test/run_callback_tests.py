@@ -26,6 +26,7 @@ callback = "\n".join(method(signature) for signature in [
     "private final class Transfer implements Result",
     "private static final class CharacteristicIdentity",
     "private static final class NotificationBatch",
+    "private static final class CompactFrames",
     "private boolean completeTransfer(",
     "private void abortTransfer(",
     "private boolean isDuplicateAdvertisement(",
@@ -74,6 +75,7 @@ public class AndroidReviewProbe {
         BluetoothGattService getService() { return new BluetoothGattService(); }
     }
     NotificationBatch pendingNotification;
+    final Map<BluetoothGatt, Object> lastTargets = new IdentityHashMap<>();
     final Map<String, byte[]> mAdvSeen = new HashMap<>();
     static final byte[] EMPTY_ADV = new byte[0];
     final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, Integer>> mInstanceIds = new IdentityHashMap<>();
@@ -196,6 +198,25 @@ public class AndroidReviewProbe {
         for (int n = 1; n < 16; n++) if (!batch.append(id, new byte[]{(byte)n})) throw new AssertionError();
         if (batch.append(id, adv) || !batch.frame("device").get(0).equals(7) ||
             batch.values.size() != 16 || batch.values.get(15)[0] != 15) throw new AssertionError("Notification window");
+        CompactFrames compact = new CompactFrames();
+        List<?> full = Arrays.asList(1, "dev", null, "180f", "2a19", 7);
+        if (compact.expand(Arrays.asList(9, 255, full)) != full ||
+            !compact.expand(new byte[]{1,-1}).equals(full)) throw new AssertionError("Read alias");
+        List<?> writeFrame = compact.expand(new byte[]{2,-1,2,4,5});
+        if (!writeFrame.subList(0, 8).equals(Arrays.asList(2,"dev",null,"180f","2a19",7,0,1)) ||
+            !Arrays.equals((byte[])writeFrame.get(8), new byte[]{4,5})) throw new AssertionError("Short write");
+        if (!compact.expand(Arrays.asList(3,255,"bytes",10,200)).equals(
+            Arrays.asList(3,"dev",null,"180f","2a19",7,"bytes",10,200))) throw new AssertionError("Short burst");
+        if (((List<?>)compact.notification("dev",batch)).size()!=9 ||
+            ((List<?>)compact.notification("dev",batch)).size()!=3) throw new AssertionError("Short group");
+        byte[] raw = (byte[])compact.notification("dev", new NotificationBatch(id,new byte[]{42}));
+        if (!Arrays.equals(raw,new byte[]{5,0,42})) throw new AssertionError("Short notification");
+        compact.clear();
+        try {
+            compact.expand(new byte[]{1,-1});
+            throw new AssertionError("Stale target");
+        } catch (IllegalArgumentException expected) {}
+        System.out.println("PASS: compact handles, unsigned slots and reset");
         System.out.println("PASS: bounded live append and notification grouping");
         Transfer expired = probe.new Transfer(3, replies::add);
         expired.packets.addAll(Arrays.asList(adv, adv));

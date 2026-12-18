@@ -17,6 +17,12 @@ function loadManagers() {
     get(index) { return this[index]; }
   }
   const mocks = {
+    '@ohos/flutter_ohos': {
+      BasicMessageChannel: class { setMessageHandler() {} },
+      MethodChannel: class { setMethodCallHandler() {} },
+      StandardMessageCodec: { INSTANCE: {} },
+      MethodCall: class { constructor(method, args) { this.method = method; this.args = args; } },
+    },
     '@kit.ConnectivityKit': {
       ble: { GattWriteType: { WRITE: 0, WRITE_NO_RESPONSE: 1 } },
       connection: { getPairState: () => 2, BondState: { BOND_STATE_BONDED: 2 } },
@@ -392,4 +398,47 @@ test('a stale write cannot block or remove a new connection with the same token'
   await active;
   assert.deepEqual(current.replies, [['success', [3, 2, 0, '']]]);
   assert.equal(plugin.gattCache.bursts.size, 0);
+});
+
+test('compact channel restores the entire target, slices headers and resets its slots', async () => {
+  const Channel = loadManagers()('./BleDataChannel').default;
+  const calls = [];
+  const channel = new Channel({ getBinaryMessenger: () => ({}) }, {
+    onMethodCall(call, result) { calls.push(call); result.success(true); },
+    characteristicManager: {
+      async writeBurst(args, packets, token, timeout, result) {
+        calls.push({ args, packets, token, timeout });
+        result.success([3, packets.length, 0, '']);
+      },
+    },
+  });
+  const send = frame => new Promise(reply => channel.onMessage(frame, { reply }));
+  assert.equal(await send(0), 3);
+  channel.reset(true);
+  assert.equal(await send(0), 7);
+  channel.reset(true, true);
+  assert.equal(await send(0), 15);
+  const read = new Uint8Array([1, 255]);
+  assert.equal((await send(read))[0], -1);
+  assert.equal(await send([9, 255, [1, 'device', '1801', '180f', '2a19', 7]]), true);
+  assert.equal(await send(read), true);
+  assert.equal(await send(new Uint8Array([2, 255, 2, 42, 8])), true);
+  assert.equal(calls[2].method, 'writeCharacteristic');
+  assert.deepEqual(calls[2].args.get('value'), new Uint8Array([42, 8]));
+  assert.equal(calls[2].args.get('write_type'), 0);
+  assert.equal(calls[2].args.get('allow_long_write'), 1);
+  assert.deepEqual(await send([3, 255, [new Uint8Array([11])], 17, 100]), [3, 1, 0, '']);
+  assert.equal(calls[3].token, 17);
+  assert.equal(calls[3].timeout, 100);
+  for (const { args } of calls) {
+    assert.equal(args.get('remote_id'), 'device');
+    assert.equal(args.get('primary_service_uuid'), '1801');
+    assert.equal(args.get('service_uuid'), '180f');
+    assert.equal(args.get('characteristic_uuid'), '2a19');
+    assert.equal(args.get('instance_id'), 7);
+  }
+  assert.equal((await send(new Uint8Array([2, 255, 3])))[0], -1);
+  channel.reset(true, true);
+  assert.equal((await send(read))[0], -1);
+  assert.equal(calls.length, 4);
 });

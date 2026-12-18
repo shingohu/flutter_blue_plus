@@ -348,7 +348,7 @@ final class FlutterBluePlusDarwin extends FlutterBluePlusPlatform implements BmP
 
   Future<void> _flutterRestart() async {
     // wait for all devices to disconnect
-    if ((await methodChannel.invokeMethod('flutterRestart', 2)) != 0) {
+    if ((await methodChannel.invokeMethod('flutterRestart', 3)) != 0) {
       await Future.delayed(Duration(milliseconds: 50));
       while ((await methodChannel.invokeMethod('connectedCount')) != 0) {
         await Future.delayed(Duration(milliseconds: 50));

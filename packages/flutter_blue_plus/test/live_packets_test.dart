@@ -41,7 +41,7 @@ void main() {
     FlutterBluePlusPlatform.instance = backend;
     messenger.setMockMethodCallHandler(control, (call) async {
       if (call.method == 'flutterRestart') {
-        expect(call.arguments, 2);
+        expect(call.arguments, 3);
         return 0;
       }
       return true;

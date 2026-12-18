@@ -186,7 +186,7 @@ export default class FlutterBluePlusOhosPlugin implements FlutterPlugin, MethodC
    * @param result - 结果回调, 用于向 Flutter 端返回成功/错误
    */
   async onMethodCall(call: MethodCall, result: MethodResult): Promise<void> {
-    if (call.method === 'flutterRestart') this.channel?.reset(call.args === 2);
+    if (call.method === 'flutterRestart') this.channel?.reset(call.args === 2 || call.args === 3, call.args === 3);
     await this.dispatcher.onMethodCall(call, result);
   }
 }

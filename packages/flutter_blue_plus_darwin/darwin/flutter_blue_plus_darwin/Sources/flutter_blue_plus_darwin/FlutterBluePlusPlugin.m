@@ -49,6 +49,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 @property(nonatomic) FlutterBasicMessageChannel *dataChannel;
 @property(nonatomic) BOOL dataEnabled;
 @property(nonatomic) BOOL streaming;
+@property(nonatomic) NSMutableDictionary<NSNumber *, NSArray *> *compactTargets;
 @property(nonatomic) NSMutableDictionary<NSString *, FBPWriteBurst *> *bursts;
 @property(nonatomic, retain) NSObject<FlutterPluginRegistrar> *registrar;
 @property(nonatomic, retain) FlutterMethodChannel *methodChannel;
@@ -152,14 +153,49 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     }
 }
 
+// Rehydrate the address only. Characteristic lookup and CoreBluetooth
+// backpressure still use the current peripheral and its service revision.
+- (NSArray *)expandPacket:(id)message
+{
+    if ([message isKindOfClass:FlutterStandardTypedData.class]) {
+        NSData *data = [message data];
+        const uint8_t *p = data.bytes;
+        if (data.length < 2) return nil;
+        NSArray *t = self.compactTargets[@(p[1])];
+        if (!t) return nil;
+        if (p[0] == 1 && data.length == 2) return @[@1, t[0], t[1], t[2], t[3], t[4]];
+        if (p[0] != 2 || data.length < 3 || data.length > 515 || p[2] > 2) return nil;
+        NSData *value = [data subdataWithRange:NSMakeRange(3, data.length - 3)];
+        return @[@2, t[0], t[1], t[2], t[3], t[4], @(p[2] & 1), @(p[2] >> 1),
+                 [FlutterStandardTypedData typedDataWithBytes:value]];
+    }
+    if (![message isKindOfClass:NSArray.class]) return nil;
+    NSArray *f = message;
+    if (f.count == 3 && [f[0] isEqual:@9]) {
+        NSArray *full = f[2];
+        if (![f[1] isKindOfClass:NSNumber.class] || [f[1] unsignedIntegerValue] > 255 ||
+            ![full isKindOfClass:NSArray.class] || !full.count ||
+            ![@[@1,@2,@3] containsObject:full[0]] ||
+            full.count != ([full[0] isEqual:@1] ? 6 : 9)) return nil;
+        self.compactTargets[f[1]] = [full subarrayWithRange:NSMakeRange(1, 5)];
+        return full;
+    }
+    if (f.count == 5 && [f[0] isEqual:@3]) {
+        NSArray *t = self.compactTargets[f[1]];
+        if (!t) return nil;
+        return @[@3, t[0], t[1], t[2], t[3], t[4], f[2], f[3], f[4]];
+    }
+    return f;
+}
+
 - (void)handleData:(id)message reply:(FlutterReply)reply
 {
     if ([message isEqual:@0]) {
         self.dataEnabled = YES;
-        reply(self.streaming ? @7 : @3);
+        reply(self.compactTargets ? @15 : self.streaming ? @7 : @3);
         return;
     }
-    NSArray *frame = message;
+    NSArray *frame = self.compactTargets ? [self expandPacket:message] : message;
     if (![frame isKindOfClass:[NSArray class]] || frame.count < 3) { reply(nil); return; }
     int op = [frame[0] intValue];
     NSString *remote = frame[1];
@@ -346,7 +382,8 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
         if ([@"flutterRestart" isEqualToString:call.method])
         {
             self.dataEnabled = NO;
-            self.streaming = [call.arguments isEqual:@2];
+            self.compactTargets = [call.arguments isEqual:@3] ? [NSMutableDictionary new] : nil;
+            self.streaming = self.compactTargets != nil || [call.arguments isEqual:@2];
             // no adapter?
             if (self.centralManager == nil) {
                 result(@(0)); // no work to do

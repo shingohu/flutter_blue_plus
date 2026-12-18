@@ -1813,14 +1813,61 @@ void FlutterBluePlusWinrtPlugin::Emit(const std::string& method, const flutter::
     }
 }
 
+bool FlutterBluePlusWinrtPlugin::ExpandTarget(const Value& message, flutter::EncodableList& out) {
+    using List = flutter::EncodableList;
+    if (auto bytes = std::get_if<std::vector<uint8_t>>(&message)) {
+        if (bytes->size() < 2) return false;
+        auto it = targets_.find((*bytes)[1]);
+        if (it == targets_.end()) return false;
+        int op = (*bytes)[0];
+        out.push_back(Value(op));
+        out.insert(out.end(), it->second.begin(), it->second.end());
+        if (op == 1) return bytes->size() == 2;
+        if (op != 2 || bytes->size() < 3 || bytes->size() > 515 || (*bytes)[2] > 2) return false;
+        out.emplace_back((*bytes)[2] & 1);
+        out.emplace_back((*bytes)[2] >> 1);
+        out.emplace_back(std::vector<uint8_t>(bytes->begin() + 3, bytes->end()));
+        return true;
+    }
+    auto f = std::get_if<List>(&message);
+    if (!f || f->size() < 3) return false;
+    auto op = std::get_if<int32_t>(&(*f)[0]);
+    auto slot = std::get_if<int32_t>(&(*f)[1]);
+    if (!op || !slot || *slot < 0 || *slot > 255) return false;
+    if (*op == 9 && f->size() == 3) {
+        auto full = std::get_if<List>(&(*f)[2]);
+        if (!full || full->empty()) return false;
+        auto kind = std::get_if<int32_t>(&(*full)[0]);
+        if (!kind || *kind < 1 || *kind > 3 || full->size() != (*kind == 1 ? 6u : 9u)) return false;
+        targets_[*slot] = List(full->begin() + 1, full->begin() + 6);
+        out = *full;
+        return true;
+    }
+    if (*op != 3 || f->size() != 5) return false;
+    auto it = targets_.find(*slot);
+    if (it == targets_.end()) return false;
+    out.emplace_back(3);
+    out.insert(out.end(), it->second.begin(), it->second.end());
+    out.insert(out.end(), f->begin() + 2, f->end());
+    return true;
+}
+
 void FlutterBluePlusWinrtPlugin::HandleData(const Value& message, const Reply& reply) {
     using List = flutter::EncodableList;
     if (auto hello = std::get_if<int32_t>(&message); hello && *hello == 0) {
         data_enabled_ = true;
-        reply(Value(streaming_ ? 7 : 3));
+        reply(Value(compact_ ? 15 : streaming_ ? 7 : 3));
         return;
     }
-    auto frame = std::get_if<List>(&message);
+    const auto* frame = std::get_if<List>(&message);
+    List expanded;
+    if (compact_ && (!frame || (frame->size() > 1 && std::holds_alternative<int32_t>((*frame)[1])))) {
+        if (!ExpandTarget(message, expanded)) {
+            reply(Value());
+            return;
+        }
+        frame = &expanded;
+    }
     if (!frame || frame->size() < 3 || !std::holds_alternative<int32_t>(frame->at(0)) ||
         !std::holds_alternative<std::string>(frame->at(1))) {
         reply(Value());
@@ -1957,7 +2004,9 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
     if (method == "flutterRestart") {
         data_enabled_ = false;
         auto version = std::get_if<int32_t>(method_call.arguments());
-        streaming_ = version && *version == 2;
+        compact_ = version && *version == 3;
+        streaming_ = compact_ || (version && *version == 2);
+        targets_.clear();
         int count = 0;
         watcher_.Stop();
 

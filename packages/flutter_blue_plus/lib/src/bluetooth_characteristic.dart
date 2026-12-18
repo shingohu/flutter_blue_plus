@@ -76,8 +76,7 @@ class BluetoothCharacteristic {
   ///   - anytime a notification arrives (if subscribed)
   ///   - when the device is disconnected it is cleared
   List<int> get lastValue {
-    String key = "${primaryServiceUuid ?? ""}:$serviceUuid:$characteristicUuid:$instanceId";
-    return FlutterBluePlus._lastChrs[remoteId]?[key] ?? [];
+    return FlutterBluePlus._lastChrs[remoteId]?.get(this) ?? [];
   }
 
   /// this stream emits values:
@@ -452,6 +451,39 @@ class CharacteristicProperties {
         'notifyEncryptionRequired: $notifyEncryptionRequired, '
         'indicateEncryptionRequired: $indicateEncryptionRequired'
         '}';
+  }
+}
+
+// Keep the most recent entry handy for notification streams. Snapshot each
+// new key once because an application can mutate the bytes of a Guid.
+typedef _LastValueKey = (Guid?, Guid, Guid, int);
+
+class _LastValue {
+  final _LastValueKey key;
+  List<int> value;
+  _LastValue(this.key, this.value);
+}
+
+class _LastValues {
+  final _entries = <_LastValueKey, _LastValue>{};
+  _LastValue? _recent;
+
+  _LastValue? _lookup(_LastValueKey key) => _recent?.key == key ? _recent : _entries[key];
+
+  List<int>? get(BluetoothCharacteristic c) =>
+      _lookup((c.primaryServiceUuid, c.serviceUuid, c.characteristicUuid, c.instanceId))?.value;
+
+  void put(BmCharacteristicData event) {
+    final key = (event.primaryServiceUuid, event.serviceUuid, event.characteristicUuid, event.instanceId);
+    final entry = _lookup(key);
+    if (entry != null) {
+      entry.value = event.value;
+      _recent = entry;
+      return;
+    }
+    Guid copy(Guid guid) => Guid.fromBytes(Uint8List.fromList(guid.bytes));
+    final saved = (key.$1 == null ? null : copy(key.$1!), copy(key.$2), copy(key.$3), key.$4);
+    _entries[saved] = _recent = _LastValue(saved, event.value);
   }
 }
 

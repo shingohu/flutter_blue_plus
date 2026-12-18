@@ -18,7 +18,7 @@ class FlutterBluePlus {
   static final Map<DeviceIdentifier, BmMtuChangedResponse> _mtuValues = {};
   static final Map<DeviceIdentifier, String> _platformNames = {};
   static final Map<DeviceIdentifier, String> _advNames = {};
-  static final Map<DeviceIdentifier, Map<String, List<int>>> _lastChrs = {};
+  static final Map<DeviceIdentifier, _LastValues> _lastChrs = {};
   static final Map<DeviceIdentifier, Map<String, List<int>>> _lastDescs = {};
   static final Map<DeviceIdentifier, List<StreamSubscription>> _deviceSubscriptions = {};
   static final Map<DeviceIdentifier, List<StreamSubscription>> _delayedSubscriptions = {};
@@ -675,17 +675,14 @@ class FlutterBluePlus {
       }
     });
 
-    // keep track of characteristic values
-    _mergeStreams([
-      FlutterBluePlusPlatform.instance.onCharacteristicReceived,
-      FlutterBluePlusPlatform.instance.onCharacteristicWritten
-    ]).listen((r) {
-      if (r.success == true) {
-        String key = "${r.primaryServiceUuid ?? ""}:${r.serviceUuid}:${r.characteristicUuid}:${r.instanceId}";
-        _lastChrs[r.remoteId] ??= {};
-        _lastChrs[r.remoteId]![key] = r.value;
-      }
-    });
+    // Subscribe directly so cache updates need no intermediate async stream.
+    void remember(BmCharacteristicData event) {
+      if (!event.success) return;
+      final values = _lastChrs[event.remoteId] ??= _LastValues();
+      values.put(event);
+    }
+    FlutterBluePlusPlatform.instance.onCharacteristicReceived.listen(remember);
+    FlutterBluePlusPlatform.instance.onCharacteristicWritten.listen(remember);
 
     // keep track of descriptor values
     _mergeStreams(

@@ -98,6 +98,8 @@ public class FlutterBluePlusPlugin implements
     private BasicMessageChannel<Object> dataChannel;
     private volatile boolean dataEnabled;
     private volatile boolean streaming;
+    private boolean compact;
+    private final CompactFrames frames = new CompactFrames();
     private volatile NotificationBatch pendingNotification;
     // GATT identity, not device address, fences callbacks from earlier connections.
     private final Map<BluetoothGatt, Transfer> transfers = new ConcurrentHashMap<>();
@@ -126,6 +128,7 @@ public class FlutterBluePlusPlugin implements
     private static final byte[] EMPTY_ADV = new byte[0];
     // Only populated from a completed discovery, under mMethodCallMutex.
     private final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, CharacteristicIdentity>> mInstanceIds = new ConcurrentHashMap<>();
+    private final Map<BluetoothGatt, ChrFound> lastTargets = new IdentityHashMap<>();
     private final Map<String, Integer> mScanCounts = new ConcurrentHashMap<>();
     private HashMap<String, Object> mScanFilters = new HashMap<String, Object>();
 
@@ -362,14 +365,77 @@ public class FlutterBluePlusPlugin implements
         }
     }
 
+    // Platform-thread tables. Entries are addresses, never BluetoothGatt
+    // references. Both directions replace a slot in the same FIFO as its uses.
+    private static final class CompactFrames {
+        final Object[][] targets = new Object[256][];
+        final CharacteristicIdentity[] sources = new CharacteristicIdentity[256];
+        int next;
+
+        void clear() {
+            Arrays.fill(targets, null);
+            Arrays.fill(sources, null);
+            next = 0;
+        }
+
+        List<?> expand(Object message) {
+            if (message instanceof byte[]) {
+                byte[] bytes = (byte[]) message;
+                if (bytes.length < 2) throw new IllegalArgumentException("Missing header");
+                Object[] t = targets[bytes[1] & 255];
+                if (t == null) throw new IllegalArgumentException("Unknown BLE handle");
+                if (bytes[0] == 1 && bytes.length == 2)
+                    return Arrays.asList(1, t[0], t[1], t[2], t[3], t[4]);
+                if (bytes[0] != 2 || bytes.length < 3 || bytes.length > 515 ||
+                    (bytes[2] & 255) > 2) throw new IllegalArgumentException("Invalid compact write");
+                return Arrays.asList(2, t[0], t[1], t[2], t[3], t[4],
+                    bytes[2] & 1, bytes[2] >> 1, Arrays.copyOfRange(bytes, 3, bytes.length));
+            }
+            List<?> f = (List<?>) message;
+            if (f.get(0).equals(9) && f.size() == 3) {
+                List<?> full = (List<?>) f.get(2);
+                int op = (int) full.get(0);
+                if (op < 1 || op > 3 || full.size() != (op == 1 ? 6 : 9))
+                    throw new IllegalArgumentException("Invalid BLE registration");
+                targets[(int) f.get(1)] = full.subList(1, 6).toArray();
+                return full;
+            }
+            if (f.get(0).equals(3) && f.size() == 5 && f.get(1) instanceof Integer) {
+                Object[] t = targets[(int) f.get(1)];
+                if (t == null) throw new IllegalArgumentException("Unknown BLE handle");
+                return Arrays.asList(3, t[0], t[1], t[2], t[3], t[4], f.get(2), f.get(3), f.get(4));
+            }
+            return f;
+        }
+
+        Object notification(String remote, NotificationBatch batch) {
+            CharacteristicIdentity id = batch.id;
+            int slot = id.rxSlot;
+            if (slot < 0 || sources[slot] != id) {
+                slot = id.rxSlot = next;
+                next = (next + 1) & 255;
+                sources[slot] = id;
+                List<Object> first = new ArrayList<>(batch.frame(remote));
+                first.add(slot);
+                return first;
+            }
+            if (batch.values != null) return Arrays.asList(7, slot, batch.values);
+            byte[] packet = new byte[2 + batch.first.length];
+            packet[0] = 5;
+            packet[1] = (byte) slot;
+            System.arraycopy(batch.first, 0, packet, 2, batch.first.length);
+            return packet;
+        }
+    }
+
     private void handleData(Object message, BasicMessageChannel.Reply<Object> reply) {
         if (Integer.valueOf(0).equals(message)) {
             dataEnabled = true;
-            reply.reply(streaming ? 7 : 3);
+            reply.reply(compact ? 15 : streaming ? 7 : 3);
             return;
         }
         try {
-            List<?> frame = (List<?>) message;
+            List<?> frame = compact ? frames.expand(message) : (List<?>) message;
             int op = (int) frame.get(0);
             String remote = (String) frame.get(1);
             if (op == 4 || op == 6) {
@@ -490,7 +556,9 @@ public class FlutterBluePlusPlugin implements
                 case "flutterRestart":
                 {
                     dataEnabled = false;
-                    streaming = Integer.valueOf(2).equals(call.arguments);
+                    compact = Integer.valueOf(3).equals(call.arguments);
+                    streaming = compact || Integer.valueOf(2).equals(call.arguments);
+                    frames.clear();
                     pendingNotification = null;
                     // no adapter?
                     if (mBluetoothAdapter == null) {
@@ -1023,6 +1091,7 @@ public class FlutterBluePlusPlugin implements
                     }
 
                     // discover services
+                    lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
                     if(gatt.discoverServices() == false) {
                         result.error("discoverServices", "gatt.discoverServices() returned false", null);
@@ -1056,7 +1125,7 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
                     // find characteristic
-                    ChrFound found = locateCharacteristic(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
+                    ChrFound found = locateDataTarget(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
                     if (found.error != null) {
                         result.error("readCharacteristic", found.error, null);
                         break;
@@ -1115,7 +1184,7 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
                     // find characteristic
-                    ChrFound found = locateCharacteristic(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
+                    ChrFound found = locateDataTarget(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
                     if (found.error != null) {
                         result.error("writeCharacteristic", found.error, null);
                         break;
@@ -1646,6 +1715,7 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
+                    lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
                     refreshMethod.invoke(gatt);
 
@@ -1874,6 +1944,7 @@ public class FlutterBluePlusPlugin implements
     private static final class CharacteristicIdentity {
         final String primary, service, characteristic;
         final int instance;
+        int rxSlot = -1;
         CharacteristicIdentity(HashMap<String, Object> fields, int instance) {
             this.primary = (String) fields.get("primary_service_uuid");
             this.service = (String) fields.get("service_uuid");
@@ -1911,6 +1982,20 @@ public class FlutterBluePlusPlugin implements
         return 0;
     }
 
+
+    private ChrFound locateDataTarget(BluetoothGatt gatt, String primary, String service,
+                                      String characteristic, int instance) {
+        Map<BluetoothGattCharacteristic, CharacteristicIdentity> index = mInstanceIds.get(gatt);
+        ChrFound last = lastTargets.get(gatt);
+        if (last != null && index != null) {
+            CharacteristicIdentity id = index.get(last.characteristic);
+            if (id != null && id.instance == instance && java.util.Objects.equals(id.primary, primary)
+                    && id.service.equals(service) && id.characteristic.equals(characteristic)) return last;
+        }
+        ChrFound result = locateCharacteristic(gatt, primary, service, characteristic, instance);
+        if (index != null && result.error == null) lastTargets.put(gatt, result);
+        return result;
+    }
 
     private ChrFound locateCharacteristic(BluetoothGatt gatt,
                                         String primaryServiceUuid,
@@ -2067,6 +2152,7 @@ public class FlutterBluePlusPlugin implements
             }
         }
 
+        lastTargets.clear();
         mInstanceIds.clear();
         mConnectedDevices.clear();
         mCurrentlyConnectingDevices.clear();
@@ -2517,6 +2603,7 @@ public class FlutterBluePlusPlugin implements
                 if(newState == BluetoothProfile.STATE_DISCONNECTED) {
 
                     // remove from connected devices
+                    lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
                     abortTransfer(gatt);
                     mConnectedDevices.remove(remoteId);
@@ -2559,6 +2646,7 @@ public class FlutterBluePlusPlugin implements
         {
             runWithCurrentGatt(gatt, () -> {
                 LogLevel level = status == 0 ? LogLevel.DEBUG : LogLevel.ERROR;
+                lastTargets.remove(gatt);
                 mInstanceIds.remove(gatt);
                 if (status == BluetoothGatt.GATT_SUCCESS) mInstanceIds.put(gatt, new IdentityHashMap<>());
                 log(level, "onServicesDiscovered:");
@@ -2588,6 +2676,7 @@ public class FlutterBluePlusPlugin implements
         @Override
         public void onServiceChanged(BluetoothGatt gatt) {
             runWithCurrentGatt(gatt, () -> {
+                lastTargets.remove(gatt);
                 mInstanceIds.remove(gatt);
                 abortTransfer(gatt);
             });
@@ -2608,6 +2697,7 @@ public class FlutterBluePlusPlugin implements
 
                     // Service Changed 0x2A05
                     if (characteristicUuid.equals("2a05")) {
+                        lastTargets.remove(gatt);
                         mInstanceIds.remove(gatt);
                         abortTransfer(gatt);
                         HashMap<String, Object> response = bmBluetoothDevice(gatt.getDevice());
@@ -3247,7 +3337,8 @@ public class FlutterBluePlusPlugin implements
         mainHandler.post(() -> runWithCurrentGatt(gatt, () -> {
             if (pendingNotification == batch) pendingNotification = null;
             if (dataEnabled && streaming && mInstanceIds.get(gatt) == index) {
-                dataChannel.send(batch.frame(gatt.getDevice().getAddress()));
+                String remote = gatt.getDevice().getAddress();
+                dataChannel.send(compact ? frames.notification(remote, batch) : batch.frame(remote));
             }
         }));
     }

@@ -212,6 +212,16 @@ static void testBurst(void)
     [plugin handleData:@0 reply:^(id result) { expect([result isEqual:@3], @"V1 handshake"); }];
     plugin.streaming = YES;
     [plugin handleData:@0 reply:^(id result) { expect([result isEqual:@7], @"streaming handshake"); }];
+    plugin.compactTargets = [NSMutableDictionary new];
+    [plugin handleData:@0 reply:^(id result) { expect([result isEqual:@15], @"compact handshake"); }];
+    NSArray *full = @[@1, @"dev", NSNull.null, @"180f", @"2a19", @7];
+    expect([[plugin expandPacket:@[@9,@255,full]] isEqual:full], @"compact registration");
+    uint8_t bytes[] = {2,255,1,0,255};
+    NSArray *shortWrite = [plugin expandPacket:[FlutterStandardTypedData typedDataWithBytes:
+        [NSData dataWithBytes:bytes length:sizeof(bytes)]]];
+    expect([shortWrite[1] isEqual:@"dev"] && [shortWrite[6] isEqual:@1] &&
+        [[shortWrite[8] data] length] == 2, @"compact write");
+    expect([[plugin expandPacket:@[@3,@255,@[],@4,@100]][5] isEqual:@7], @"compact burst");
     plugin.dataEnabled = NO;
     NSData *a = [@"a" dataUsingEncoding:NSUTF8StringEncoding];
     NSData *b = [@"b" dataUsingEncoding:NSUTF8StringEncoding];

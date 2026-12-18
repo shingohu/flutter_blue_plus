@@ -49,6 +49,9 @@ class FlutterBluePlusWinrtPlugin : public flutter::Plugin {
   std::unique_ptr<flutter::BasicMessageChannel<Value>> data_;
   bool data_enabled_ = false;
   bool streaming_ = false;
+  bool compact_ = false;
+  std::map<int32_t, flutter::EncodableList> targets_;
+  bool ExpandTarget(const Value& message, flutter::EncodableList& out);
 
   struct Burst {
     int token;

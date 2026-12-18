@@ -14,7 +14,7 @@ dependencies:
   flutter_blue_plus_platform_interface:
     git:
       url: https://github.com/shingohu/flutter_blue_plus.git
-      ref: codex/ble-low-latency
+      ref: codex/ble-binary-v2
       path: packages/flutter_blue_plus_platform_interface
 
 dev_dependencies:
