@@ -90,7 +90,7 @@ same repository ref. Use the app-facing package as the only direct dependency:
 flutter_blue_plus:
   git:
     url: https://github.com/shingohu/flutter_blue_plus.git
-    ref: 2.0.4
+    ref: codex/ble-low-latency
     path: packages/flutter_blue_plus
 ```
 
@@ -403,6 +403,22 @@ for(BluetoothCharacteristic c in characteristics) {
 // Writes to a characteristic
 await c.write([0x12, 0x34]);
 ```
+
+For a characteristic supporting write without response, use `writePackets` when
+several independently framed packets are ready. Each call accepts 1–32 packets.
+Each packet must fit the negotiated write payload and be at most 512 bytes.
+Await the burst before submitting the next one to bound outstanding data.
+
+```dart
+await c.writePackets([frame1, frame2], timeout: const Duration(seconds: 2));
+```
+
+The plugin snapshots the bytes on entry and holds the operation lock across
+the burst. Native backends can return acknowledgements together. Successful
+packets appear on the write stream in order. Completion indicates local
+acceptance only. A timeout or error can leave some packets sent, so avoid
+automatically resending a burst. After a timeout, reconnect before continuing.
+Keep using `write` when each packet needs a response or a cancellation check.
 
 **allowLongWrite**: To write large characteristics (up to 512 bytes) regardless of mtu, use `allowLongWrite`:
 

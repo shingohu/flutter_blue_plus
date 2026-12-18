@@ -137,6 +137,7 @@ class BluetoothCharacteristic {
       // Start listening now, before invokeMethod, to ensure we don't miss the response
       Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnReceivedStream ??=
           FlutterBluePlusPlatform.instance.onCharacteristicReceived.where((p) =>
+              !p.isNotification &&
               p.remoteId == remoteId &&
               p.primaryServiceUuid == primaryServiceUuid &&
               p.serviceUuid == serviceUuid &&
@@ -196,46 +197,97 @@ class BluetoothCharacteristic {
 
     final scope = _OperationScope(device, "writeCharacteristic", timeout);
     try {
-      final writeType = withoutResponse ? BmWriteType.withoutResponse : BmWriteType.withResponse;
-
-      var request = BmWriteCharacteristicRequest(
-        remoteId: remoteId,
-        primaryServiceUuid: primaryServiceUuid,
-        serviceUuid: serviceUuid,
-        characteristicUuid: characteristicUuid,
-        instanceId: instanceId,
-        writeType: writeType,
-        allowLongWrite: allowLongWrite,
-        value: value,
-      );
-
-      // Start listening now, before invokeMethod, to ensure we don't miss the response
-      Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnWrittenStream ??=
-          FlutterBluePlusPlatform.instance.onCharacteristicWritten.where((p) =>
-              p.remoteId == remoteId &&
-              p.primaryServiceUuid == primaryServiceUuid &&
-              p.serviceUuid == serviceUuid &&
-              p.characteristicUuid == characteristicUuid &&
-              p.instanceId == instanceId)));
-
-      // invoke
-      await scope.invoke(
-          () => FlutterBluePlus._invokePlatform(() => FlutterBluePlusPlatform.instance.writeCharacteristic(request)));
-
-      // wait for response so that we can:
-      //  1. check for success (writeWithResponse)
-      //  2. wait until the packet has been sent, to prevent iOS & Android dropping packets (writeWithoutResponse)
-      BmCharacteristicData response = await scope.wait(futureResponse);
-
-      // failed?
-      if (!response.success) {
-        throw FlutterBluePlusException(_nativeError, "writeCharacteristic", response.errorCode, response.errorString);
-      }
-
-      return;
+      await _writeLocked(scope, value, withoutResponse, allowLongWrite);
     } finally {
       await scope.close();
       mtx.give();
+    }
+  }
+
+  /// Sends 1–32 already-framed packets without response, in order, holding
+  /// the same operation lock as [write]. Await before submitting more packets.
+  /// A platform may report successful packets together at the end of a burst.
+  /// Completion means local acceptance, not delivery to the peripheral.
+  /// Errors can leave a prefix sent. Never blindly replay a failed burst.
+  Future<void> writePackets(List<List<int>> packets,
+      {Duration timeout = const Duration(seconds: 15)}) async {
+    if (packets.isEmpty || packets.length > 32 || packets.any((p) => p.length > 512)) {
+      throw ArgumentError('Expected 1–32 packets, each at most 512 bytes');
+    }
+    if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
+    if (device.isDisconnected) {
+      throw FlutterBluePlusException(
+          ErrorPlatform.fbp, 'writePackets', FbpErrorCode.deviceIsDisconnected.index, 'device is not connected');
+    }
+    final frames = packets.map(Uint8List.fromList).toList(growable: false);
+    final mutex = _MutexFactory.getMutexForKey(FlutterBluePlus._bleOperationMutexKey(remoteId));
+    await mutex.take(timeout: timeout, function: 'writePackets');
+    final scope = _OperationScope(device, 'writePackets', timeout);
+    try {
+      final platform = FlutterBluePlusPlatform.instance;
+      if (platform is BmPacketWriter) {
+        final target = BmWriteCharacteristicRequest(
+          remoteId: remoteId, primaryServiceUuid: primaryServiceUuid, serviceUuid: serviceUuid,
+          characteristicUuid: characteristicUuid, instanceId: instanceId,
+          writeType: BmWriteType.withoutResponse, allowLongWrite: false, value: frames.first);
+        BmPacketTransfer? transfer;
+        try {
+          await scope.invoke(() {
+            transfer = (platform as BmPacketWriter).writePackets(target, frames, timeout);
+            return transfer?.done ?? Future<void>.value();
+          });
+          if (transfer != null) return;
+        } finally {
+          transfer?.cancel();
+        }
+      }
+      // Direct backends (BlueZ, Web Bluetooth) and older plugins use the
+      // same deadline, without releasing the device between packets.
+      for (final frame in frames) {
+        await _writeLocked(scope, frame, true, false);
+      }
+    } finally {
+      await scope.close();
+      mutex.give();
+    }
+  }
+
+  Future<void> _writeLocked(_OperationScope scope, List<int> value,
+      bool withoutResponse, bool allowLongWrite) async {
+    final writeType = withoutResponse ? BmWriteType.withoutResponse : BmWriteType.withResponse;
+
+    var request = BmWriteCharacteristicRequest(
+      remoteId: remoteId,
+      primaryServiceUuid: primaryServiceUuid,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+      instanceId: instanceId,
+      writeType: writeType,
+      allowLongWrite: allowLongWrite,
+      value: value,
+    );
+
+    // Start listening now, before invokeMethod, to ensure we don't miss the response
+    Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnWrittenStream ??=
+        FlutterBluePlusPlatform.instance.onCharacteristicWritten.where((p) =>
+            p.remoteId == remoteId &&
+            p.primaryServiceUuid == primaryServiceUuid &&
+            p.serviceUuid == serviceUuid &&
+            p.characteristicUuid == characteristicUuid &&
+            p.instanceId == instanceId)));
+
+    // invoke
+    await scope.invoke(
+        () => FlutterBluePlus._invokePlatform(() => FlutterBluePlusPlatform.instance.writeCharacteristic(request)));
+
+    // wait for response so that we can:
+    //  1. check for success (writeWithResponse)
+    //  2. wait until the packet has been sent, to prevent iOS & Android dropping packets (writeWithoutResponse)
+    BmCharacteristicData response = await scope.wait(futureResponse);
+
+    // failed?
+    if (!response.success) {
+      throw FlutterBluePlusException(_nativeError, "writeCharacteristic", response.errorCode, response.errorString);
     }
   }
 

@@ -22,9 +22,17 @@ static void expect(BOOL condition, NSString *message)
 @property(nonatomic) CBPeripheralState state;
 @property(nonatomic) id delegate;
 @property(nonatomic) int mtu;
+@property(nonatomic) int slots;
+@property(nonatomic) NSMutableArray *sent;
 @end
 
 @implementation TestPeripheral
+- (BOOL)canSendWriteWithoutResponse { return self.slots > 0; }
+- (void)writeValue:(NSData *)value forCharacteristic:(CBCharacteristic *)characteristic type:(CBCharacteristicWriteType)type {
+    expect(type == CBCharacteristicWriteWithoutResponse && self.slots > 0, @"flow control");
+    [self.sent addObject:value];
+    self.slots--;
+}
 - (id)copyWithZone:(NSZone *)zone { return self; }
 @end
 
@@ -63,6 +71,7 @@ static TestPlugin *makePlugin(void)
     plugin.instanceIds = [NSMutableDictionary new];
     plugin.discoveryErrors = [NSMutableDictionary new];
     plugin.didWriteWithoutResponse = [NSMutableDictionary new];
+    plugin.bursts = [NSMutableDictionary new];
     plugin.writeChrs = [NSMutableDictionary new];
     plugin.writeDescs = [NSMutableDictionary new];
     TestChannel *channel = [TestChannel new];
@@ -191,6 +200,39 @@ static void testInstanceIdCache(void)
     puts("PASS: characteristic identity and cache invalidation");
 }
 
+static void testBurst(void)
+{
+    TestPlugin *plugin = makePlugin();
+    TestPeripheral *p = connectPeripheral(plugin, 23);
+    p.sent = [NSMutableArray new];
+    FBPWriteBurst *burst = [FBPWriteBurst new];
+    burst.peripheral = (CBPeripheral *)p;
+    NSData *a = [@"a" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *b = [@"b" dataUsingEncoding:NSUTF8StringEncoding];
+    burst.packets = @[[FlutterStandardTypedData typedDataWithBytes:a],
+                      [FlutterStandardTypedData typedDataWithBytes:b]];
+    burst.deadline = NSProcessInfo.processInfo.systemUptime + 10;
+    __block int replies = 0;
+    burst.reply = ^(id result) {
+        expect([result isEqual:@[@3, @2, @0, @""]], @"aggregate completion");
+        replies++;
+    };
+    plugin.bursts[p.identifier.UUIDString] = burst;
+    p.slots = 1;
+    [plugin drainBurst:burst];
+    expect(replies == 0 && p.sent.count == 1, @"pause when backpressured");
+    p.slots = 1;
+    [plugin peripheralIsReadyToSendWriteWithoutResponse:(CBPeripheral *)p];
+    expect(replies == 1 && [p.sent isEqual:@[a, b]] && !plugin.bursts.count, @"resume in order");
+    burst.sent = 0;
+    burst.reply = ^(id result) { expect([result[2] intValue] != 0, @"cancel"); replies++; };
+    plugin.bursts[p.identifier.UUIDString] = burst;
+    [plugin peripheral:(CBPeripheral *)p didModifyServices:@[]];
+    expect(replies == 2 && !plugin.bursts.count, @"service reset cancels queued frames");
+    disconnectPeripheral(plugin, p);
+    puts("PASS: burst pause, readiness and service invalidation");
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -198,6 +240,7 @@ int main(void)
         testMultipleConnectionsAndReconnect();
         testAdapterOff();
         testInstanceIdCache();
+        testBurst();
     }
     return 0;
 }

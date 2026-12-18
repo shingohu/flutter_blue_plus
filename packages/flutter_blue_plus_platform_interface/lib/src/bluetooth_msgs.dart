@@ -491,7 +491,12 @@ class BmCharacteristicData {
   final int errorCode;
   final String errorString;
 
+  /// True only when the backend can distinguish an unsolicited notification
+  /// from a read callback. CoreBluetooth uses one callback for both.
+  final bool isNotification;
+
   BmCharacteristicData({
+    this.isNotification = false,
     required this.remoteId,
     required this.primaryServiceUuid,
     required this.serviceUuid,

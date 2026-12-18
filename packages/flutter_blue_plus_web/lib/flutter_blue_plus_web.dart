@@ -345,14 +345,11 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
         );
       }
 
-      final serviceUuid = request.serviceUuid.str128;
-      final charUuid = request.characteristicUuid.str128;
-
       // Resolve characteristic from cache using instanceId
       final characteristic = _findCharacteristicOrThrow(
         devId: device.remoteId,
-        serviceUuid: Guid(serviceUuid),
-        charUuid: Guid(charUuid),
+        serviceUuid: request.serviceUuid,
+        charUuid: request.characteristicUuid,
         instanceId: request.instanceId,
       );
 
@@ -365,7 +362,7 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
           serviceUuid: request.serviceUuid,
           characteristicUuid: request.characteristicUuid,
           instanceId: request.instanceId,
-          value: value.buffer.asUint8List(),
+          value: Uint8List.sublistView(value),
           success: true,
           errorCode: 0,
           errorString: '',
@@ -413,14 +410,11 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
         );
       }
 
-      final serviceUuid = request.serviceUuid.str128;
-      final charUuid = request.characteristicUuid.str128;
-
       // Resolve characteristic by instanceId from cache
       final characteristic = _findCharacteristicOrThrow(
         devId: device.remoteId,
-        serviceUuid: Guid(serviceUuid),
-        charUuid: Guid(charUuid),
+        serviceUuid: request.serviceUuid,
+        charUuid: request.characteristicUuid,
         instanceId: request.instanceId,
       );
 
@@ -437,7 +431,7 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
           characteristicUuid: request.characteristicUuid,
           instanceId: request.instanceId,
           descriptorUuid: Guid.fromString(descriptor.uuid),
-          value: value.buffer.asUint8List(),
+          value: Uint8List.sublistView(value),
           success: true,
           errorCode: 0,
           errorString: '',
@@ -485,14 +479,11 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
       );
     }
 
-    final serviceUuid = request.serviceUuid.str128;
-    final charUuid = request.characteristicUuid.str128;
-
     // Resolve from cache using instanceId
     final characteristic = _findCharacteristicOrThrow(
       devId: device.remoteId,
-      serviceUuid: Guid(serviceUuid),
-      charUuid: Guid(charUuid),
+      serviceUuid: request.serviceUuid,
+      charUuid: request.characteristicUuid,
       instanceId: request.instanceId,
     );
 
@@ -652,21 +643,20 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
         );
       }
 
-      final serviceUuid = request.serviceUuid.str128;
-      final charUuid = request.characteristicUuid.str128;
-
       // Resolve characteristic from cache using instanceId
       final characteristic = _findCharacteristicOrThrow(
         devId: device.remoteId,
-        serviceUuid: Guid(serviceUuid),
-        charUuid: Guid(charUuid),
+        serviceUuid: request.serviceUuid,
+        charUuid: request.characteristicUuid,
         instanceId: request.instanceId,
       );
 
+      final value = request.value;
+      final bytes = value is Uint8List ? value : Uint8List.fromList(value);
       if (request.writeType == BmWriteType.withResponse) {
-        await characteristic.writeValueWithResponse(Uint8List.fromList(request.value).toJS).toDart;
+        await characteristic.writeValueWithResponse(bytes.toJS).toDart;
       } else {
-        await characteristic.writeValueWithoutResponse(Uint8List.fromList(request.value).toJS).toDart;
+        await characteristic.writeValueWithoutResponse(bytes.toJS).toDart;
       }
 
       _onCharacteristicWrittenController.add(
@@ -724,14 +714,11 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
         );
       }
 
-      final serviceUuid = request.serviceUuid.str128;
-      final charUuid = request.characteristicUuid.str128;
-
       // Resolve characteristic by instanceId from cache
       final characteristic = _findCharacteristicOrThrow(
         devId: device.remoteId,
-        serviceUuid: Guid(serviceUuid),
-        charUuid: Guid(charUuid),
+        serviceUuid: request.serviceUuid,
+        charUuid: request.characteristicUuid,
         instanceId: request.instanceId,
       );
 
@@ -781,16 +768,17 @@ final class FlutterBluePlusWeb extends FlutterBluePlusPlatform {
     final characteristic = event.target as BluetoothRemoteGATTCharacteristic;
 
     final devId = characteristic.service.device.remoteId;
-    final svcUuid = characteristic.service.uuid;
+    final svcUuid = Guid(characteristic.service.uuid);
+    final bytes = characteristic.value?.toDart;
 
     _onCharacteristicReceivedController.add(
       BmCharacteristicData(
         remoteId: devId,
         primaryServiceUuid: null,
-        serviceUuid: Guid.fromString(svcUuid),
+        serviceUuid: svcUuid,
         characteristicUuid: Guid.fromString(characteristic.uuid),
-        instanceId: _instanceId(devId, Guid(svcUuid), characteristic),
-        value: characteristic.value?.toDart.buffer.asUint8List() ?? [],
+        instanceId: _instanceId(devId, svcUuid, characteristic),
+        value: bytes == null ? [] : Uint8List.sublistView(bytes),
         success: true,
         errorCode: 0,
         errorString: '',

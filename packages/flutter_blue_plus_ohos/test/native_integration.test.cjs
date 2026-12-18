@@ -298,3 +298,44 @@ test('notification identity lookup is shared by handle only within a service rev
   assert.equal(count, 2);
   assert.equal(f.events.at(-1).data.get('instance_id'), 7);
 });
+
+test('burst uses one session, stops on partial failure and honors cancellation', async () => {
+  const { plugin, gatt, characteristic, serviceReads } = fixture();
+  characteristic.properties.writeNoResponse = true;
+  const manager = plugin.characteristicManager;
+  const packets = [1, 2, 3].map(n => new Uint8Array([n]));
+  const sent = [];
+  gatt.writeCharacteristicValue = async (target, type) => {
+    assert.equal(type, 1);
+    sent.push(new Uint8Array(target.characteristicValue)[0]);
+    if (sent.length === 2) throw { code: 123, message: 'rejected' };
+  };
+  const partial = result();
+  await manager.writeBurst(request().args, packets, 1, 1000, partial);
+  assert.deepEqual(sent, [1, 2]);
+  assert.deepEqual(partial.replies, [['success', [3, 1, 123, 'rejected']]]);
+  assert.equal(serviceReads(), 1);
+  const stopped = result();
+  gatt.writeCharacteristicValue = async () => manager.cancelBurst('device', 2);
+  await manager.writeBurst(request().args, packets, 2, 1000, stopped);
+  assert.deepEqual(stopped.replies[0][1].slice(0, 3), [3, 1, -1]);
+  const good = result();
+  gatt.writeCharacteristicValue = async () => {};
+  await manager.writeBurst(request().args, packets, 3, 1000, good);
+  assert.deepEqual(good.replies, [['success', [3, 3, 0, '']]]);
+});
+
+test('v1 read and write return the bytes inline without emitting a second event', async () => {
+  const { plugin, events } = fixture();
+  const read = result();
+  await plugin.characteristicManager.readCharacteristic(request({ inline_reply: 1 }), read);
+  assert.deepEqual(read.replies, [['success', [0, new Uint8Array([42]), 0, 'GATT_SUCCESS']]]);
+  const write = result();
+  const payload = new Uint8Array([9, 8]);
+  await plugin.characteristicManager.writeCharacteristic(request({
+    inline_reply: 1, value: payload, write_type: 0, allow_long_write: 0
+  }), write);
+  assert.deepEqual(write.replies, [['success', [0, payload, 0, '']]]);
+  assert.equal(events.length, 0);
+  assert.equal(plugin.gattCache.writeChrMap.size, 0);
+});

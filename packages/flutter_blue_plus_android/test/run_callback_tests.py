@@ -23,6 +23,9 @@ def method(signature):
     return source[start:end]
 
 callback = "\n".join(method(signature) for signature in [
+    "private final class Transfer implements Result",
+    "private boolean completeTransfer(",
+    "private void abortTransfer(",
     "private boolean isDuplicateAdvertisement(",
     "public void onServiceChanged(BluetoothGatt gatt)",
     "public void onCharacteristicWrite(BluetoothGatt gatt,",
@@ -43,7 +46,28 @@ public class AndroidReviewProbe {
         BluetoothDevice getDevice() { return new BluetoothDevice(); }
     }
     static class BluetoothGattService { String getUuid() { return "180f"; } }
+    interface Result {
+        void success(Object value);
+        void error(String code, String message, Object details);
+        void notImplemented();
+    }
+    static class BasicMessageChannel {
+        interface Reply<T> { void reply(T value); }
+    }
+    static class android {
+        static class os {
+            static class SystemClock { static long elapsedRealtime() { return 10; } }
+        }
+    }
+    final Map<BluetoothGatt, Transfer> transfers = new IdentityHashMap<>();
+    final List<Byte> submitted = new ArrayList<>();
+    String submitWrite(BluetoothGatt gatt, BluetoothGattCharacteristic target, byte[] data, int type) {
+        submitted.add(data[0]);
+        return null;
+    }
+    void sendEvent(String name, HashMap<String, Object> event) { methodChannel.invokeMethod(name, event); }
     static class BluetoothGattCharacteristic {
+        static final int WRITE_TYPE_NO_RESPONSE = 1;
         String getUuid() { return "2a19"; }
         BluetoothGattService getService() { return new BluetoothGattService(); }
     }
@@ -117,6 +141,45 @@ public class AndroidReviewProbe {
             ((byte[]) probe.events.get(0).get("value"))[0] != 3 || probe.mMtu.get("device") != 247) {
             throw new AssertionError("Current callbacks must still update caches and deliver responses");
         }
+        List<Object> replies = new ArrayList<>();
+        BluetoothGattCharacteristic target = new BluetoothGattCharacteristic();
+        Transfer read = probe.new Transfer(1, replies::add);
+        read.begin(oldGatt, target);
+        if (probe.completeTransfer(oldGatt, target, false, null, 0) ||
+            probe.completeTransfer(oldGatt, new BluetoothGattCharacteristic(), true, adv, 0) ||
+            !probe.completeTransfer(oldGatt, target, true, adv, 0) || replies.size() != 1 ||
+            !probe.transfers.isEmpty()) throw new AssertionError("Correlated direct read");
+        Transfer write = probe.new Transfer(2, replies::add);
+        write.packets.add(adv);
+        write.begin(oldGatt, target);
+        probe.onCharacteristicWrite(oldGatt, target, 5);
+        if (!replies.get(1).equals(Arrays.asList(0, adv, 5, "success"))) throw new AssertionError("Write status");
+        for (int fail : new int[]{0, 7}) {
+            Transfer burst = probe.new Transfer(3, replies::add);
+            burst.packets.addAll(Arrays.asList(new byte[]{1}, new byte[]{2}, new byte[]{3}));
+            burst.deadline = 100;
+            burst.begin(oldGatt, target);
+            probe.submitted.clear();
+            probe.onCharacteristicWrite(nextGatt, target, 0);
+            if (!probe.submitted.isEmpty()) throw new AssertionError("Stale GATT advanced queue");
+            probe.onCharacteristicWrite(oldGatt, target, 0);
+            probe.onCharacteristicWrite(oldGatt, target, fail);
+            if (fail == 0) probe.onCharacteristicWrite(oldGatt, target, 0);
+            if (!probe.submitted.equals(fail == 0 ? Arrays.asList((byte)2, (byte)3) : Arrays.asList((byte)2)) ||
+                !probe.transfers.isEmpty() ||
+                !replies.get(replies.size()-1).equals(Arrays.asList(3, fail == 0 ? 3 : 1, fail, "success")))
+                throw new AssertionError("Burst completion / stop on error");
+        }
+        Transfer expired = probe.new Transfer(3, replies::add);
+        expired.packets.addAll(Arrays.asList(adv, adv));
+        expired.begin(oldGatt, target);
+        probe.submitted.clear();
+        probe.onCharacteristicWrite(oldGatt, target, 0);
+        if (!probe.submitted.isEmpty() || !probe.transfers.isEmpty()) throw new AssertionError("Deadline");
+        expired.begin(oldGatt, target);
+        probe.onServiceChanged(oldGatt);
+        if (!probe.transfers.isEmpty()) throw new AssertionError("Services reset");
+        System.out.println("PASS: correlated GATT replies, native queue, deadline and partial failure");
         System.out.println("PASS: obsolete callbacks and queued events are fenced; current write/MTU/RSSI work");
     }
 }

@@ -1,6 +1,7 @@
 #ifndef FLUTTER_PLUGIN_FLUTTER_BLUE_PLUS_WINRT_PLUGIN_H_
 #define FLUTTER_PLUGIN_FLUTTER_BLUE_PLUS_WINRT_PLUGIN_H_
 
+#include <flutter/basic_message_channel.h>
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
@@ -40,6 +41,21 @@ class FlutterBluePlusWinrtPlugin : public flutter::Plugin {
   void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue> &method_call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  using Value = flutter::EncodableValue;
+  using Reply = flutter::MessageReply<Value>;
+  void HandleData(const Value& message, const Reply& reply);
+  void Emit(const std::string& method, const flutter::EncodableMap& args);
+  std::unique_ptr<flutter::BasicMessageChannel<Value>> data_;
+  bool data_enabled_ = false;
+
+  struct Burst {
+    int token;
+    std::atomic<bool> cancelled{false};
+  };
+  // Protected by gatt_cache_mutex_. Never hold it across a WinRT await.
+  std::map<std::string, std::shared_ptr<Burst>> bursts_;
+  winrt::fire_and_forget WritePacketsAsync(flutter::EncodableList frame, Reply reply);
 
   flutter::PluginRegistrarWindows* registrar_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;

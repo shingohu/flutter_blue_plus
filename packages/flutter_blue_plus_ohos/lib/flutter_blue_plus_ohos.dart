@@ -3,9 +3,18 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_blue_plus_platform_interface/ble_transport.dart';
 import 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_interface.dart';
 
-final class FlutterBluePlusOhos extends FlutterBluePlusPlatform {
+final class FlutterBluePlusOhos extends FlutterBluePlusPlatform implements BmPacketWriter {
+  late final _transport = BleTransport(_onCharacteristicReceivedController.add,
+      _onCharacteristicWrittenController.add, _methodCallHandler);
+
+  @override
+  BmPacketTransfer? writePackets(BmWriteCharacteristicRequest target,
+          List<Uint8List> packets, Duration timeout) =>
+      _transport.writePackets(target, packets, timeout);
+
   @visibleForTesting
   final methodChannel = const MethodChannel('flutter_blue_plus/methods');
 
@@ -240,6 +249,10 @@ final class FlutterBluePlusOhos extends FlutterBluePlusPlatform {
   Future<bool> readCharacteristic(
     BmReadCharacteristicRequest request,
   ) async {
+    if (_logLevel != LogLevel.verbose) {
+      final transfer = _transport.read(request);
+      if (transfer != null) return transfer;
+    }
     return await _callOhosMethod<bool>(
       'readCharacteristic',
       request.toMap(),
@@ -380,6 +393,10 @@ final class FlutterBluePlusOhos extends FlutterBluePlusPlatform {
   Future<bool> writeCharacteristic(
     BmWriteCharacteristicRequest request,
   ) async {
+    if (_logLevel != LogLevel.verbose) {
+      final transfer = _transport.write(request);
+      if (transfer != null) return transfer;
+    }
     return await _callOhosMethod<bool>(
       'writeCharacteristic',
       request.toMap(),
@@ -452,6 +469,7 @@ final class FlutterBluePlusOhos extends FlutterBluePlusPlatform {
         await Future.delayed(Duration(milliseconds: 50));
       }
     }
+    await _transport.start();
     _didRestart = true;
   }
 
