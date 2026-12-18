@@ -420,6 +420,33 @@ acceptance only. A timeout or error can leave some packets sent, so avoid
 automatically resending a burst. After a timeout, reconnect before continuing.
 Keep using `write` when each packet needs a response or a cancellation check.
 
+For a live source of packets, open a bounded session on a connected
+characteristic that supports writes without response. The same payload limits
+apply. The session takes a snapshot when it accepts each packet.
+
+```dart
+Future<void> sendLive(BluetoothCharacteristic c, Stream<List<int>> source) async {
+  final session = c.openWriteSession(maxPendingPackets: 32);
+  try {
+    await for (final packet in source) {
+      while (!session.tryAdd(packet)) {
+        await session.ready;
+      }
+    }
+  } finally {
+    await session.close();
+  }
+}
+```
+
+`pendingPackets` includes in-flight packets. The default limit is 32 and the
+allowed range is 1–256. `add` throws on overflow. `flush()` waits for the queue
+to empty and allows further writes. `close()` stops admission and drains it.
+The operation lock is released between bursts of up to 32 packets. The timeout
+applies per burst. A disconnect, adapter shutdown, service reset or write
+failure ends the session. Observe `done` for asynchronous errors when the source
+can sit idle. Only start a new session once the device is ready again.
+
 **allowLongWrite**: To write large characteristics (up to 512 bytes) regardless of mtu, use `allowLongWrite`:
 
 ```dart
@@ -469,6 +496,27 @@ device.cancelWhenDisconnected(subscription);
 // it will default to **notifications**. This matches how CoreBluetooth works on iOS.
 await characteristic.setNotifyValue(true);
 ```
+
+### Decode incoming packets
+
+Use `decodeValues` for CPU-intensive parsing. Pass a synchronous top-level or
+static function accepting `Uint8List` and returning a sendable result.
+
+```dart
+final decoded = characteristic.decodeValues(parsePacket).listen(
+  handlePacket,
+  onError: handlePacketError,
+);
+device.cancelWhenDisconnected(decoded);
+await characteristic.setNotifyValue(true);
+```
+
+Each native subscription uses one worker isolate. Packets from reads and
+notifications stay in order. Decoder errors appear on the stream and parsing
+continues. Exceeding `maxPendingPackets` (default 64, range 1–4096) ends the
+native stream with an error. Cancel the subscription when finished. Web uses
+synchronous decoding without a worker queue. For lightweight processing,
+`onValueReceived` avoids the extra isolate startup and message copies.
 
 ### Last Value Stream
 

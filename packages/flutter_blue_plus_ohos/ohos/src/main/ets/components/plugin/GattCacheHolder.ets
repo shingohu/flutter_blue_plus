@@ -18,6 +18,16 @@ import { ble } from '@kit.ConnectivityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import BleUtils from './BleUtils';
 
+export class GattWriteBurst {
+  token: number;
+  packets: Uint8Array[];
+
+  constructor(token: number, packets: Uint8Array[]) {
+    this.token = token;
+    this.packets = packets;
+  }
+}
+
 export class GattSession {
   public active: boolean = true;
   public notificationLoad: Promise<ble.GattService[]> | undefined = undefined;
@@ -76,6 +86,7 @@ export default class GattCacheHolder {
    * 不同设备的操作互不阻塞。
    */
   public gattLockMap: Map<string, Promise<void>> = new Map();
+  public bursts: Map<string, GattWriteBurst> = new Map();
   private sessions: Map<string, GattSession> = new Map();
 
   sessionFor(remoteId: string, gatt: ble.GattClientDevice,
@@ -154,6 +165,7 @@ export default class GattCacheHolder {
   }
 
   private clearWritesForDevice(remoteId: string): void {
+    this.bursts.delete(remoteId);
     const prefix = remoteId + ':';
     this.writeChrMap.forEach((_value, key) => {
       if (key.startsWith(prefix)) this.writeChrMap.delete(key);
@@ -169,6 +181,7 @@ export default class GattCacheHolder {
       session.active = false;
       if (!this.gattLockMap.has(remoteId)) this.sessions.delete(remoteId);
     });
+    this.bursts.clear();
     this.mtuMap.clear();
     this.writeChrMap.clear();
     this.writeDescMap.clear();

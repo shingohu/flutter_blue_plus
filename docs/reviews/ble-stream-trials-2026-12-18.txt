@@ -1,0 +1,33 @@
+Android arm64 release, simulated BLE, times in microseconds.
+Positive width enables grouping. Negative width sends one event per value.
+The first two rows warm up the notification path.
+P50 and P95 measure time from synthetic notification to Dart listener.
+RTT is the shortest clock probe round trip.
+Live write stats list packets, burst starts and accepted appends.
+Worker P95 measures the interval between root-isolate timer ticks.
+width=8 count=400 errors=0 messages=117 p50=287 p95=704 rtt=48
+width=1 count=400 errors=0 messages=400 p50=312 p95=1960 rtt=51
+width=-8 count=400 errors=0 messages=400 p50=1613 p95=3123 rtt=254
+width=8 count=400 errors=0 messages=92 p50=512 p95=1001 rtt=139
+width=8 count=400 errors=0 messages=98 p50=552 p95=997 rtt=169
+width=-8 count=400 errors=0 messages=400 p50=1458 p95=3118 rtt=156
+width=1 count=400 errors=0 messages=400 p50=533 p95=1185 rtt=164
+width=-1 count=400 errors=0 messages=400 p50=531 p95=976 rtt=163
+width=-1 count=400 errors=0 messages=400 p50=489 p95=936 rtt=160
+width=1 count=400 errors=0 messages=400 p50=511 p95=736 rtt=315
+width=8 count=400 errors=0 messages=102 p50=477 p95=880 rtt=309
+width=-8 count=400 errors=0 messages=400 p50=1663 p95=3064 rtt=317
+width=-8 count=400 errors=0 messages=400 p50=1849 p95=3068 rtt=326
+width=8 count=400 errors=0 messages=92 p50=533 p95=917 rtt=296
+width=-1 count=400 errors=0 messages=400 p50=495 p95=909 rtt=339
+width=1 count=400 errors=0 messages=400 p50=514 p95=922 rtt=317
+width=1 count=400 errors=0 messages=399 p50=493 p95=951 rtt=191
+width=-1 count=400 errors=0 messages=400 p50=371 p95=672 rtt=298
+live=false timeUs=597372 stats=[256, 64, 0]
+live=true timeUs=547148 stats=[256, 8, 56]
+live=true timeUs=546002 stats=[256, 8, 56]
+live=false timeUs=594053 stats=[256, 64, 0]
+worker=false events=400 errors=0 elapsed=2000362 ticks=920 p95=4866
+worker=true events=400 errors=0 elapsed=1999791 ticks=999 p95=2327
+worker=true events=400 errors=0 elapsed=2001013 ticks=1000 p95=2327
+worker=false events=400 errors=0 elapsed=2001469 ticks=819 p95=4813

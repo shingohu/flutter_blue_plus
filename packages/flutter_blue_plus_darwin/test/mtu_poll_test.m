@@ -27,6 +27,7 @@ static void expect(BOOL condition, NSString *message)
 @end
 
 @implementation TestPeripheral
+- (NSUInteger)maximumWriteValueLengthForType:(CBCharacteristicWriteType)type { return self.mtu - 3; }
 - (BOOL)canSendWriteWithoutResponse { return self.slots > 0; }
 - (void)writeValue:(NSData *)value forCharacteristic:(CBCharacteristic *)characteristic type:(CBCharacteristicWriteType)type {
     expect(type == CBCharacteristicWriteWithoutResponse && self.slots > 0, @"flow control");
@@ -207,6 +208,11 @@ static void testBurst(void)
     p.sent = [NSMutableArray new];
     FBPWriteBurst *burst = [FBPWriteBurst new];
     burst.peripheral = (CBPeripheral *)p;
+    burst.token = @17;
+    [plugin handleData:@0 reply:^(id result) { expect([result isEqual:@3], @"V1 handshake"); }];
+    plugin.streaming = YES;
+    [plugin handleData:@0 reply:^(id result) { expect([result isEqual:@7], @"streaming handshake"); }];
+    plugin.dataEnabled = NO;
     NSData *a = [@"a" dataUsingEncoding:NSUTF8StringEncoding];
     NSData *b = [@"b" dataUsingEncoding:NSUTF8StringEncoding];
     burst.packets = @[[FlutterStandardTypedData typedDataWithBytes:a],
@@ -214,16 +220,26 @@ static void testBurst(void)
     burst.deadline = NSProcessInfo.processInfo.systemUptime + 10;
     __block int replies = 0;
     burst.reply = ^(id result) {
-        expect([result isEqual:@[@3, @2, @0, @""]], @"aggregate completion");
+        expect([result isEqual:@[@3, @3, @0, @""]], @"aggregate completion");
         replies++;
     };
     plugin.bursts[p.identifier.UUIDString] = burst;
     p.slots = 1;
     [plugin drainBurst:burst];
     expect(replies == 0 && p.sent.count == 1, @"pause when backpressured");
-    p.slots = 1;
+    NSArray *extra = @[[FlutterStandardTypedData typedDataWithBytes:a]];
+    [plugin handleData:@[@6, p.identifier.UUIDString, @18, @2, extra] reply:^(id result) {
+        expect([result isEqual:@NO], @"reject stale token");
+    }];
+    [plugin handleData:@[@6, p.identifier.UUIDString, @17, @2, extra] reply:^(id result) {
+        expect([result isEqual:@YES], @"append while paused");
+    }];
+    [plugin handleData:@[@6, p.identifier.UUIDString, @17, @2, extra] reply:^(id result) {
+        expect([result isEqual:@NO], @"prevent duplicate append");
+    }];
+    p.slots = 2;
     [plugin peripheralIsReadyToSendWriteWithoutResponse:(CBPeripheral *)p];
-    expect(replies == 1 && [p.sent isEqual:@[a, b]] && !plugin.bursts.count, @"resume in order");
+    expect(replies == 1 && [p.sent isEqual:@[a, b, a]] && !plugin.bursts.count, @"resume in order");
     burst.sent = 0;
     burst.reply = ^(id result) { expect([result[2] intValue] != 0, @"cancel"); replies++; };
     plugin.bursts[p.identifier.UUIDString] = burst;

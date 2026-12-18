@@ -1817,7 +1817,7 @@ void FlutterBluePlusWinrtPlugin::HandleData(const Value& message, const Reply& r
     using List = flutter::EncodableList;
     if (auto hello = std::get_if<int32_t>(&message); hello && *hello == 0) {
         data_enabled_ = true;
-        reply(Value(3));
+        reply(Value(streaming_ ? 7 : 3));
         return;
     }
     auto frame = std::get_if<List>(&message);
@@ -1828,6 +1828,28 @@ void FlutterBluePlusWinrtPlugin::HandleData(const Value& message, const Reply& r
     }
     const auto& f = *frame;
     const int op = std::get<int32_t>(f[0]);
+    if (op == 6 && streaming_ && f.size() == 5) {
+        bool accepted = false;
+        const auto* extra = std::get_if<List>(&f[4]);
+        const auto* token = std::get_if<int32_t>(&f[2]);
+        const auto* offset = std::get_if<int32_t>(&f[3]);
+        {
+            std::lock_guard<std::mutex> lock(gatt_cache_mutex_);
+            auto it = bursts_.find(std::get<std::string>(f[1]));
+            if (it != bursts_.end() && token && offset && extra && !extra->empty()) {
+                auto& burst = *it->second;
+                std::lock_guard<std::mutex> queue_lock(burst.packets_mutex);
+                if (burst.accepting && !burst.cancelled && burst.token == *token &&
+                    static_cast<size_t>(*offset) == burst.packets.size() &&
+                    extra->size() <= 32 - burst.packets.size()) {
+                    burst.packets.insert(burst.packets.end(), extra->begin(), extra->end());
+                    accepted = true;
+                }
+            }
+        }
+        reply(Value(accepted));
+        return;
+    }
     if (op == 4) {
         {
             std::lock_guard<std::mutex> lock(gatt_cache_mutex_);
@@ -1874,7 +1896,8 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WritePacketsAsync(flutter::En
     int status = -1;
     std::string error;
     try {
-        const auto& packets = std::get<flutter::EncodableList>(f[6]);
+        auto& packets = burst->packets;
+        packets = std::move(std::get<flutter::EncodableList>(f[6]));
         const auto deadline = Clock::now() + std::chrono::milliseconds(std::get<int32_t>(f[8]));
         burst->token = std::get<int32_t>(f[7]);
         if (packets.empty() || packets.size() > 32) throw std::invalid_argument("Invalid packet count");
@@ -1893,11 +1916,21 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WritePacketsAsync(flutter::En
             f[2].IsNull() ? std::string() : std::get<std::string>(f[2]), std::get<int32_t>(f[5]));
         if (!characteristic) throw std::runtime_error("Characteristic not found");
         co_await winrt::resume_background();
-        for (const auto& packet : packets) {
+        for (;;) {
             if (!*alive) co_return;
+            std::vector<uint8_t> bytes;
+            {
+                std::lock_guard<std::mutex> lock(burst->packets_mutex);
+                if (static_cast<size_t>(sent) == packets.size()) {
+                    burst->accepting = false;
+                    status = 0;
+                    break;
+                }
+                bytes = std::move(std::get<std::vector<uint8_t>>(packets[sent]));
+            }
             if (burst->cancelled || Clock::now() >= deadline) throw std::runtime_error("Burst cancelled or timed out");
             Windows::Storage::Streams::DataWriter writer;
-            writer.WriteBytes(std::get<std::vector<uint8_t>>(packet));
+            writer.WriteBytes(bytes);
             auto result = co_await characteristic.WriteValueWithResultAsync(
                 writer.DetachBuffer(), GattWriteOption::WriteWithoutResponse);
             if (result.Status() != GattCommunicationStatus::Success) {
@@ -1907,7 +1940,6 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WritePacketsAsync(flutter::En
             }
             ++sent;
         }
-        if (sent == static_cast<int>(packets.size())) status = 0;
     } catch (const std::exception& e) { error = e.what(); }
       catch (...) { error = "Write failed"; }
     co_await ui;
@@ -1924,6 +1956,8 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
     const auto& method = method_call.method_name();
     if (method == "flutterRestart") {
         data_enabled_ = false;
+        auto version = std::get_if<int32_t>(method_call.arguments());
+        streaming_ = version && *version == 2;
         int count = 0;
         watcher_.Stop();
 

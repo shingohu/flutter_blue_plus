@@ -15,7 +15,11 @@ abstract interface class BmPacketWriter {
 final class BmPacketTransfer {
   final Future<void> done;
   final void Function() cancel;
-  BmPacketTransfer(this.done, this.cancel);
+  // Only a matching, still-active native burst can accept extra packets.
+  // Its final completion count is authoritative even if an append was late.
+  final bool Function(List<Uint8List>)? append;
+  int? completed;
+  BmPacketTransfer(this.done, this.cancel, {this.append});
 }
 
 /// Wire v1. Positional StandardMessageCodec frames preserve typed byte arrays
@@ -30,6 +34,7 @@ final class BleTransport {
   final Future<void> Function(MethodCall) control;
   bool _enabled = false;
   bool _queue = false;
+  bool _append = false;
   int _nextId = 0;
   final _pending = <String, Object>{};
 
@@ -39,8 +44,9 @@ final class BleTransport {
     channel.setMessageHandler(_event);
     // Old plugins have no handler and return null. Probe once per restart.
     final capabilities = await channel.send(0);
-    _enabled = capabilities == 1 || capabilities == 3;
-    _queue = capabilities == 3;
+    _append = capabilities == 7;
+    _queue = _append || capabilities == 3;
+    _enabled = _queue || capabilities == 1;
   }
 
   Future<Object?> _event(Object? message) async {
@@ -54,6 +60,26 @@ final class BleTransport {
       }
       await control(
           MethodCall(op == 3 ? 'OnScanResponse' : op as String, frame[1]));
+    } else if (op == 7) {
+      // Adjacent notifications already waiting for the platform thread.
+      // Preserve packet boundaries, order and individual stream updates.
+      final remote = DeviceIdentifier(frame[1]);
+      final primary = Guid.parse(frame[2]);
+      final service = Guid(frame[3]);
+      final characteristic = Guid(frame[4]);
+      for (final value in frame[6] as List) {
+        received(BmCharacteristicData(
+            remoteId: remote,
+            primaryServiceUuid: primary,
+            serviceUuid: service,
+            characteristicUuid: characteristic,
+            instanceId: frame[5],
+            value: value as Uint8List,
+            isNotification: true,
+            success: true,
+            errorCode: 0,
+            errorString: frame[7]));
+      }
     } else if (op == 1 || op == 2 || op == 5) {
       final event = BmCharacteristicData(
         remoteId: DeviceIdentifier(frame[1]),
@@ -178,17 +204,42 @@ final class BleTransport {
     final id = _nextId = (_nextId + 1) & 0x7fffffff;
     final token = Object();
     final remote = r.remoteId.str;
-    return BmPacketTransfer(_batch(r, packets, timeout, id, token), () {
+    final canAppend = _append && packets.length < 32;
+    final offered = canAppend ? packets.toList() : packets;
+    late final BmPacketTransfer transfer;
+    bool append(List<Uint8List> extra) {
+      if (!identical(_pending[remote], token) ||
+          extra.isEmpty ||
+          offered.length + extra.length > 32) {
+        return false;
+      }
+      // The offset prevents a missing/late append from creating a hole.
+      // Only the original request can acknowledge bytes or fail the burst.
+      channel.send([6, remote, id, offered.length, extra]).ignore();
+      offered.addAll(extra);
+      return true;
+    }
+
+    transfer = BmPacketTransfer(
+        _batch(r, offered, timeout, id, token,
+            (count) => transfer.completed = count), () {
       if (identical(_pending[remote], token)) {
         _pending.remove(remote);
         channel.send([4, remote, id]).ignore();
       }
-    });
+    }, append: canAppend ? append : null);
+    return transfer;
   }
 
-  Future<void> _batch(BmWriteCharacteristicRequest r, List<Uint8List> packets,
-      Duration timeout, int id, Object token) async {
+  Future<void> _batch(
+      BmWriteCharacteristicRequest r,
+      List<Uint8List> packets,
+      Duration timeout,
+      int id,
+      Object token,
+      void Function(int) acknowledge) async {
     final remote = r.remoteId.str;
+    final initialCount = packets.length;
     final reply = await _request([
       3,
       remote,
@@ -207,9 +258,10 @@ final class BleTransport {
     final status = reply[2] as int;
     if (completed < 0 ||
         completed > packets.length ||
-        (status == 0 && completed != packets.length)) {
+        (status == 0 && completed < initialCount)) {
       throw _error(null);
     }
+    acknowledge(completed);
     for (var i = 0; i < completed; i++) {
       _ack(r, packets[i], 0, '');
     }

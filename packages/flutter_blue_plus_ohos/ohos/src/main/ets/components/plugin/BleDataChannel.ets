@@ -22,6 +22,7 @@ export default class BleDataChannel {
   private control: MethodChannel;
   private data: BasicMessageChannel<Object>;
   private enabled: boolean = false;
+  private streaming: boolean = false;
   private plugin: FlutterBluePlusOhosPlugin;
 
   constructor(binding: FlutterPluginBinding, plugin: FlutterBluePlusOhosPlugin) {
@@ -33,7 +34,10 @@ export default class BleDataChannel {
     this.data.setMessageHandler(this);
   }
 
-  reset(): void { this.enabled = false; }
+  reset(streaming: boolean = false): void {
+    this.enabled = false;
+    this.streaming = streaming;
+  }
 
   detach(): void {
     this.reset();
@@ -60,13 +64,18 @@ export default class BleDataChannel {
   onMessage(message: Object, reply: Reply<Object>): void {
     if (message === 0) {
       this.enabled = true;
-      reply.reply(3);
+      reply.reply(this.streaming ? 7 : 3);
       return;
     }
     const frame = message as Object[];
     const op = frame[0] as number;
     const remote = frame[1] as string;
     const result = new DataResult(reply);
+    if (op === 6 && this.streaming && frame.length === 5) {
+      result.success(this.plugin.characteristicManager.appendBurst(remote, frame[2] as number,
+        frame[3] as number, frame[4] as Uint8Array[]));
+      return;
+    }
     if (op === 4) {
       this.plugin.characteristicManager.cancelBurst(remote, frame[2] as number);
       result.success(true);

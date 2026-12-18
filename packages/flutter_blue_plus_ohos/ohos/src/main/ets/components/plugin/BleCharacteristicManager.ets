@@ -19,7 +19,7 @@ import { ble, connection } from '@kit.ConnectivityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import BleUtils from './BleUtils';
-import { GattSession } from './GattCacheHolder';
+import { GattSession, GattWriteBurst } from './GattCacheHolder';
 import BleGattShared, { ChrFound, GattWriteContext, GattWriteTarget } from './BleGattShared';
 import FlutterBluePlusOhosPlugin from './FlutterBluePlusOhosPlugin';
 
@@ -49,10 +49,22 @@ export default class BleCharacteristicManager {
     this.plugin = plugin;
   }
 
-  private bursts: Map<string, number> = new Map<string, number>();
+  appendBurst(remote: string, token: number, offset: number, extra: Uint8Array[]): boolean {
+    const burst = this.plugin.gattCache.bursts.get(remote);
+    if (!burst || burst.token !== token || offset !== burst.packets.length ||
+      extra.length === 0 || extra.length > 32 - offset) return false;
+    const max = BleGattShared.getMaxPayload(this.plugin.gattCache.mtuMap, remote,
+      ble.GattWriteType.WRITE_NO_RESPONSE, false);
+    for (const bytes of extra) {
+      if (bytes.length > max) return false;
+    }
+    for (const bytes of extra) burst.packets.push(bytes);
+    return true;
+  }
 
   cancelBurst(remote: string, token: number): void {
-    if (this.bursts.get(remote) === token) this.bursts.delete(remote);
+    const bursts = this.plugin.gattCache.bursts;
+    if (bursts.get(remote)?.token === token) bursts.delete(remote);
   }
 
   async writeBurst(args: Map<string, Object>, packets: Uint8Array[], token: number,
@@ -60,7 +72,7 @@ export default class BleCharacteristicManager {
     const remote = args.get('remote_id') as string;
     const devices = this.plugin.connectionManager.connectedDevices;
     const gatt = devices.get(remote);
-    if (!gatt || this.bursts.has(remote) || packets.length < 1 || packets.length > 32) {
+    if (!gatt || packets.length < 1 || packets.length > 32) {
       result.error('writePackets', 'Invalid burst, busy or disconnected', null);
       return;
     }
@@ -68,10 +80,15 @@ export default class BleCharacteristicManager {
       args.get('service_uuid') as string, args.get('characteristic_uuid') as string, args.get('instance_id') as number);
     const cache = this.plugin.gattCache;
     const session = cache.sessionFor(remote, gatt, devices);
+    if (cache.bursts.has(remote)) {
+      result.error('writePackets', 'Device busy', null);
+      return;
+    }
     const revision = session.servicesRevision;
     const deadline = Date.now() + timeoutMs;
     let sent = 0;
-    this.bursts.set(remote, token);
+    const burst = new GattWriteBurst(token, packets);
+    cache.bursts.set(remote, burst);
     try {
       await cache.runGatt(remote, async () => {
         const services = await cache.servicesFor(session);
@@ -82,9 +99,10 @@ export default class BleCharacteristicManager {
         for (const packet of packets) {
           if (!this.validateWritePayload(packet, 1, false, remote, result)) return;
         }
-        for (const packet of packets) {
+        while (sent < packets.length) {
+          const packet = packets[sent];
           session.assertCurrent(revision);
-          if (this.bursts.get(remote) !== token || Date.now() >= deadline) {
+          if (cache.bursts.get(remote) !== burst || Date.now() >= deadline) {
             throw new Error('Burst cancelled or timed out');
           }
           characteristic.characteristicValue = BleUtils.typedArrayToBuffer(packet);
@@ -92,13 +110,14 @@ export default class BleCharacteristicManager {
           session.assertCurrent(revision);
           sent++;
         }
+        if (cache.bursts.get(remote) === burst) cache.bursts.delete(remote);
         result.success([3, sent, 0, '']);
       }, session);
     } catch (e) {
       const error = e as BusinessError;
       result.success([3, sent, error.code || -1, error.message || 'Write failed']);
     } finally {
-      this.cancelBurst(remote, token);
+      if (cache.bursts.get(remote) === burst) cache.bursts.delete(remote);
     }
   }
 

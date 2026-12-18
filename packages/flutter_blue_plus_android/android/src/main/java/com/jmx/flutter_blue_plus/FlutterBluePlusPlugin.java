@@ -97,6 +97,8 @@ public class FlutterBluePlusPlugin implements
     private MethodChannel methodChannel;
     private BasicMessageChannel<Object> dataChannel;
     private volatile boolean dataEnabled;
+    private volatile boolean streaming;
+    private volatile NotificationBatch pendingNotification;
     // GATT identity, not device address, fences callbacks from earlier connections.
     private final Map<BluetoothGatt, Transfer> transfers = new ConcurrentHashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -338,6 +340,16 @@ public class FlutterBluePlusPlugin implements
             this.reply = reply;
         }
 
+        boolean append(int token, int offset, List<?> extra, int maxLength) {
+            if (op != 3 || token != id || packets.size() != offset ||
+                extra.isEmpty() || extra.size() > 32 - offset) return false;
+            for (Object packet : extra) {
+                if (!(packet instanceof byte[]) || ((byte[]) packet).length > maxLength) return false;
+            }
+            for (Object packet : extra) packets.add((byte[]) packet);
+            return true;
+        }
+
         void begin(BluetoothGatt gatt, BluetoothGattCharacteristic target) {
             this.target = target;
             transfers.put(gatt, this);
@@ -353,23 +365,30 @@ public class FlutterBluePlusPlugin implements
     private void handleData(Object message, BasicMessageChannel.Reply<Object> reply) {
         if (Integer.valueOf(0).equals(message)) {
             dataEnabled = true;
-            reply.reply(3);
+            reply.reply(streaming ? 7 : 3);
             return;
         }
         try {
             List<?> frame = (List<?>) message;
             int op = (int) frame.get(0);
             String remote = (String) frame.get(1);
-            if (op == 4) {
+            if (op == 4 || op == 6) {
+                boolean accepted = false;
                 acquireMutex(mMethodCallMutex);
                 try {
                     BluetoothGatt gatt = mConnectedDevices.get(remote);
                     Transfer t = gatt == null ? null : transfers.get(gatt);
-                    if (t != null && t.op == 3 && t.id == (int) frame.get(2)) abortTransfer(gatt);
+                    if (op == 6) {
+                        accepted = streaming && t != null && t.append((int) frame.get(2), (int) frame.get(3),
+                            (List<?>) frame.get(4), getMaxPayload(remote,
+                                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE, false));
+                    } else if (t != null && t.op == 3 && t.id == (int) frame.get(2)) {
+                        abortTransfer(gatt);
+                    }
                 } finally {
                     mMethodCallMutex.release();
                 }
-                reply.reply(true);
+                reply.reply(op == 4 || accepted);
                 return;
             }
             if (op < 1 || op > 3) throw new IllegalArgumentException();
@@ -471,6 +490,8 @@ public class FlutterBluePlusPlugin implements
                 case "flutterRestart":
                 {
                     dataEnabled = false;
+                    streaming = Integer.valueOf(2).equals(call.arguments);
+                    pendingNotification = null;
                     // no adapter?
                     if (mBluetoothAdapter == null) {
                         result.success(0); // no work to do
@@ -2600,6 +2621,11 @@ public class FlutterBluePlusPlugin implements
                 if (dataEnabled) {
                     String primary = id != null ? id.primary : primaryService == null ? null : uuidStr(primaryService.getUuid());
                     int instance = id != null ? id.instance : getInstanceId(gatt, characteristic, primaryService);
+                    if (streaming && !read && id != null && value != null && index == mInstanceIds.get(gatt)) {
+                        postNotification(gatt, index, id, value);
+                        return;
+                    }
+                    pendingNotification = null;
                     List<Object> event = Arrays.asList(read ? 1 : 5, gatt.getDevice().getAddress(),
                             primary, serviceUuid, characteristicUuid, instance,
                             value == null ? EMPTY_ADV : value, status == 0 ? 1 : 0, status, gattErrorString(status));
@@ -3180,6 +3206,52 @@ public class FlutterBluePlusPlugin implements
         }
     }
 
+    // Accessed under mMethodCallMutex. Only merge adjacent packets waiting
+    // for the first UI post. Never wait on a fill timer or merge across events.
+    private static final class NotificationBatch {
+        final CharacteristicIdentity id;
+        final byte[] first;
+        List<byte[]> values;
+
+        NotificationBatch(CharacteristicIdentity id, byte[] first) {
+            this.id = id;
+            this.first = first;
+        }
+
+        boolean append(CharacteristicIdentity next, byte[] value) {
+            if (id != next) return false;
+            if (values == null) {
+                values = new ArrayList<>(16);
+                values.add(first);
+            }
+            if (values.size() >= 16) return false;
+            values.add(value);
+            return true;
+        }
+
+        List<Object> frame(String remote) {
+            if (values == null) {
+                return Arrays.asList(5, remote, id.primary, id.service, id.characteristic,
+                    id.instance, first, 1, 0, gattErrorString(0));
+            }
+            return Arrays.asList(7, remote, id.primary, id.service, id.characteristic,
+                id.instance, values, gattErrorString(0));
+        }
+    }
+
+    private synchronized void postNotification(BluetoothGatt gatt,
+            Map<BluetoothGattCharacteristic, CharacteristicIdentity> index, CharacteristicIdentity id, byte[] value) {
+        if (pendingNotification != null && pendingNotification.append(id, value)) return;
+        NotificationBatch batch = new NotificationBatch(id, value);
+        pendingNotification = batch;
+        mainHandler.post(() -> runWithCurrentGatt(gatt, () -> {
+            if (pendingNotification == batch) pendingNotification = null;
+            if (dataEnabled && streaming && mInstanceIds.get(gatt) == index) {
+                dataChannel.send(batch.frame(gatt.getDevice().getAddress()));
+            }
+        }));
+    }
+
     private void sendEvent(String method, Object data) {
         if (dataEnabled) {
             dataChannel.send(Arrays.asList("OnScanResponse".equals(method) ? 3 : method, data));
@@ -3188,8 +3260,9 @@ public class FlutterBluePlusPlugin implements
         }
     }
 
-    private void invokeMethodUIThread(final String method, HashMap<String, Object> data, BluetoothGatt gatt)
+    private synchronized void invokeMethodUIThread(final String method, HashMap<String, Object> data, BluetoothGatt gatt)
     {
+        pendingNotification = null;
         // A callback may be current on the binder thread, then become obsolete
         // while queued on the UI thread. Recheck immediately before sending.
         mainHandler.post(() -> runWithCurrentGatt(gatt, () -> {
@@ -3197,8 +3270,9 @@ public class FlutterBluePlusPlugin implements
         }));
     }
 
-    private void invokeMethodUIThread(final String method, HashMap<String, Object> data)
+    private synchronized void invokeMethodUIThread(final String method, HashMap<String, Object> data)
     {
+        pendingNotification = null;
         mainHandler.post(() -> {
             //Could already be teared down at this moment
             if (methodChannel != null) {

@@ -339,3 +339,57 @@ test('v1 read and write return the bytes inline without emitting a second event'
   assert.equal(events.length, 0);
   assert.equal(plugin.gattCache.writeChrMap.size, 0);
 });
+
+test('live appends are contiguous, bounded and fenced by the active token', async () => {
+  const { plugin, gatt, characteristic } = fixture();
+  characteristic.properties.writeNoResponse = true;
+  const manager = plugin.characteristicManager;
+  const sent = [];
+  const entered = deferred();
+  const unblock = deferred();
+  gatt.writeCharacteristicValue = async (target) => {
+    sent.push(new Uint8Array(target.characteristicValue)[0]);
+    entered.resolve();
+    await unblock.promise;
+  };
+  const reply = result();
+  const running = manager.writeBurst(request().args, [new Uint8Array([0])], 1, 1000, reply);
+  await entered.promise;
+  const extra = [1,2].map(n => new Uint8Array([n]));
+  assert.equal(manager.appendBurst('device', 2, 1, extra), false);
+  assert.equal(manager.appendBurst('device', 1, 1, [new Uint8Array(513)]), false);
+  assert.equal(manager.appendBurst('device', 1, 1, extra), true);
+  assert.equal(manager.appendBurst('device', 1, 1, extra), false);
+  assert.equal(manager.appendBurst('device', 1, 3, Array(30).fill(extra[0])), false);
+  unblock.resolve();
+  await running;
+  assert.deepEqual(sent, [0,1,2]);
+  assert.deepEqual(reply.replies, [['success', [3, 3, 0, '']]]);
+  assert.equal(manager.appendBurst('device', 1, 3, extra), false);
+});
+
+test('a stale write cannot block or remove a new connection with the same token', { timeout: 5000 }, async () => {
+  const { plugin, gatt, characteristic } = fixture();
+  characteristic.properties.writeNoResponse = true;
+  const manager = plugin.characteristicManager;
+  const first = deferred(), second = deferred(), a = deferred(), b = deferred();
+  gatt.writeCharacteristicValue = async () => { first.resolve(); await a.promise; };
+  const stale = result(), current = result();
+  const old = manager.writeBurst(request().args, [new Uint8Array([1])], 1, 1000, stale);
+  await first.promise;
+  plugin.gattCache.clearForDevice('device');
+  assert.equal(manager.appendBurst('device', 1, 1, [new Uint8Array([2])]), false);
+  plugin.connectionManager.connectedDevices.set('device', {
+    ...gatt, writeCharacteristicValue: async () => { second.resolve(); await b.promise; }
+  });
+  const active = manager.writeBurst(request().args, [new Uint8Array([3])], 1, 1000, current);
+  await second.promise;
+  a.resolve();
+  await old;
+  assert.equal(stale.replies[0][1][2], -1);
+  assert.equal(manager.appendBurst('device', 1, 1, [new Uint8Array([4])]), true);
+  b.resolve();
+  await active;
+  assert.deepEqual(current.replies, [['success', [3, 2, 0, '']]]);
+  assert.equal(plugin.gattCache.bursts.size, 0);
+});

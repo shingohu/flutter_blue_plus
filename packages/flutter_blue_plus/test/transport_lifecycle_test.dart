@@ -37,10 +37,24 @@ final class AuditPlatform extends FlutterBluePlusPlatform {
   Stream<BmDescriptorData> get onDescriptorRead => descriptorRead.stream;
   @override
   Stream<BmDescriptorData> get onDescriptorWritten => descriptorWritten.stream;
+  final writes = <int>[];
   @override
-  Future<bool> writeCharacteristic(
-          BmWriteCharacteristicRequest request) async =>
-      throw StateError('write rejected');
+  Future<bool> writeCharacteristic(BmWriteCharacteristicRequest request) async {
+    if (reject) throw StateError('write rejected');
+    expect(request.writeType, BmWriteType.withoutResponse);
+    writes.add(request.value.single);
+    written.controller.add(BmCharacteristicData(
+        remoteId: request.remoteId,
+        primaryServiceUuid: request.primaryServiceUuid,
+        serviceUuid: request.serviceUuid,
+        characteristicUuid: request.characteristicUuid,
+        instanceId: request.instanceId,
+        value: request.value,
+        success: true,
+        errorCode: 0,
+        errorString: ''));
+    return true;
+  }
   @override
   Future<bool> readDescriptor(BmReadDescriptorRequest request) async =>
       throw StateError('descriptor rejected');
@@ -148,6 +162,13 @@ void main() {
     await characteristic.device.disconnect(androidDelay: 0);
     checkClean();
     platform.reject = false;
+    // A backend without BmPacketWriter must still drain in order and unsubscribe.
+    final session = characteristic.openWriteSession();
+    session.add([1]);
+    session.add([2]);
+    await session.close();
+    expect(platform.writes, [1, 2]);
+    checkClean();
     for (var i = 0; i < 5; i++) {
       await expectLater(
           characteristic.read(timeout: const Duration(milliseconds: 2)),

@@ -24,6 +24,8 @@ def method(signature):
 
 callback = "\n".join(method(signature) for signature in [
     "private final class Transfer implements Result",
+    "private static final class CharacteristicIdentity",
+    "private static final class NotificationBatch",
     "private boolean completeTransfer(",
     "private void abortTransfer(",
     "private boolean isDuplicateAdvertisement(",
@@ -32,7 +34,7 @@ callback = "\n".join(method(signature) for signature in [
     "public void onMtuChanged(BluetoothGatt gatt,",
     "public void onReadRemoteRssi(BluetoothGatt gatt,",
     "private void runWithCurrentGatt(",
-    "private void invokeMethodUIThread(final String method, HashMap<String, Object> data, BluetoothGatt gatt)",
+    "private synchronized void invokeMethodUIThread(final String method, HashMap<String, Object> data, BluetoothGatt gatt)",
 ])
 
 harness = r'''
@@ -71,6 +73,7 @@ public class AndroidReviewProbe {
         String getUuid() { return "2a19"; }
         BluetoothGattService getService() { return new BluetoothGattService(); }
     }
+    NotificationBatch pendingNotification;
     final Map<String, byte[]> mAdvSeen = new HashMap<>();
     static final byte[] EMPTY_ADV = new byte[0];
     final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, Integer>> mInstanceIds = new IdentityHashMap<>();
@@ -93,7 +96,7 @@ public class AndroidReviewProbe {
     boolean isLogEnabled(LogLevel level) { return false; }
     void log(LogLevel level, String text) {}
     String uuidStr(String uuid) { return uuid; }
-    String gattErrorString(int status) { return "success"; }
+    static String gattErrorString(int status) { return "success"; }
     BluetoothGattService getPrimaryService(BluetoothGatt gatt, BluetoothGattCharacteristic chr) { return null; }
     Integer getInstanceId(BluetoothGatt gatt, BluetoothGattCharacteristic chr, BluetoothGattService service) { return 0; }
     CALLBACK
@@ -170,6 +173,30 @@ public class AndroidReviewProbe {
                 !replies.get(replies.size()-1).equals(Arrays.asList(3, fail == 0 ? 3 : 1, fail, "success")))
                 throw new AssertionError("Burst completion / stop on error");
         }
+        Transfer live = probe.new Transfer(3, replies::add);
+        live.packets.add(adv);
+        live.deadline = 100;
+        live.id = 23;
+        live.begin(oldGatt, target);
+        if (live.append(99, 1, List.of(adv), 20) || live.append(23, 2, List.of(adv), 20) ||
+            live.append(23, 1, List.of(adv, new byte[21]), 20) ||
+            live.append(23, 1, Collections.nCopies(32, adv), 20) ||
+            !live.append(23, 1, List.of(new byte[]{42}), 20)) throw new AssertionError("Append checks");
+        probe.submitted.clear();
+        probe.onCharacteristicWrite(oldGatt, target, 0);
+        if (!probe.submitted.equals(List.of((byte)42))) throw new AssertionError("Live append");
+        probe.onCharacteristicWrite(oldGatt, target, 0);
+        if (!replies.get(replies.size()-1).equals(Arrays.asList(3, 2, 0, "success")))
+            throw new AssertionError("Combined completion");
+        CharacteristicIdentity id = new CharacteristicIdentity(new HashMap<>(), 1);
+        NotificationBatch batch = new NotificationBatch(id, adv);
+        if (!batch.frame("device").get(0).equals(5) ||
+            batch.append(new CharacteristicIdentity(new HashMap<>(), 1), adv))
+            throw new AssertionError("Mixed identity");
+        for (int n = 1; n < 16; n++) if (!batch.append(id, new byte[]{(byte)n})) throw new AssertionError();
+        if (batch.append(id, adv) || !batch.frame("device").get(0).equals(7) ||
+            batch.values.size() != 16 || batch.values.get(15)[0] != 15) throw new AssertionError("Notification window");
+        System.out.println("PASS: bounded live append and notification grouping");
         Transfer expired = probe.new Transfer(3, replies::add);
         expired.packets.addAll(Arrays.asList(adv, adv));
         expired.begin(oldGatt, target);

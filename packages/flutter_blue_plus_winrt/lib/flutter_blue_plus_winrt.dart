@@ -450,7 +450,7 @@ final class FlutterBluePlusWinrt extends FlutterBluePlusPlatform implements BmPa
     methodChannel.setMethodCallHandler(_methodCallHandler);
 
     // flutter restart - wait for all devices to disconnect
-    if ((await methodChannel.invokeMethod('flutterRestart')) != 0) {
+    if ((await methodChannel.invokeMethod('flutterRestart', 2)) != 0) {
       await Future.delayed(const Duration(milliseconds: 50));
       while ((await methodChannel.invokeMethod('connectedCount')) != 0) {
         await Future.delayed(const Duration(milliseconds: 50));

@@ -48,9 +48,14 @@ class FlutterBluePlusWinrtPlugin : public flutter::Plugin {
   void Emit(const std::string& method, const flutter::EncodableMap& args);
   std::unique_ptr<flutter::BasicMessageChannel<Value>> data_;
   bool data_enabled_ = false;
+  bool streaming_ = false;
 
   struct Burst {
     int token;
+    // The background writer owns the burst even after plugin teardown.
+    std::mutex packets_mutex;
+    flutter::EncodableList packets;
+    bool accepting = true;
     std::atomic<bool> cancelled{false};
   };
   // Protected by gatt_cache_mutex_. Never hold it across a WinRT await.

@@ -95,6 +95,15 @@ class BluetoothCharacteristic {
   ///   - anytime a notification arrives (if subscribed)
   Stream<List<int>> get onValueReceived => _receivedValues.stream(this);
 
+  /// Decode CPU-intensive packets off the UI isolate on native platforms.
+  /// Use a synchronous, sendable top-level or static function. Results are
+  /// delivered in order. Cancel the subscription to release the worker.
+  /// Overflow closes the stream with an error. Web decodes synchronously.
+  Stream<T> decodeValues<T>(T Function(Uint8List) decode, {int maxPendingPackets = 64}) {
+    RangeError.checkValueInInterval(maxPendingPackets, 1, 4096, 'maxPendingPackets');
+    return packet_decoder.decodeValues(onValueReceived, decode, maxPendingPackets);
+  }
+
   /// return true if we're subscribed to this characteristic
   ///   -  you can subscribe using setNotifyValue(true)
   bool get isNotifying {
@@ -204,6 +213,18 @@ class BluetoothCharacteristic {
     }
   }
 
+  /// Opens a bounded, without-response writer for live packet sources.
+  /// Call [BluetoothWriteSession.close] when finished. No lock is held while idle.
+  BluetoothWriteSession openWriteSession({
+    int maxPendingPackets = 32,
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    RangeError.checkValueInInterval(maxPendingPackets, 1, 256, 'maxPendingPackets');
+    if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
+    if (device.isDisconnected) throw StateError('Device is disconnected');
+    return BluetoothWriteSession._(this, maxPendingPackets, timeout);
+  }
+
   /// Sends 1–32 already-framed packets without response, in order, holding
   /// the same operation lock as [write]. Await before submitting more packets.
   /// A platform may report successful packets together at the end of a burst.
@@ -220,10 +241,15 @@ class BluetoothCharacteristic {
           ErrorPlatform.fbp, 'writePackets', FbpErrorCode.deviceIsDisconnected.index, 'device is not connected');
     }
     final frames = packets.map(Uint8List.fromList).toList(growable: false);
+    await _writeBurst(frames, timeout);
+  }
+
+  Future<int> _writeBurst(List<Uint8List> frames, Duration timeout, {BluetoothWriteSession? session}) async {
     final mutex = _MutexFactory.getMutexForKey(FlutterBluePlus._bleOperationMutexKey(remoteId));
     await mutex.take(timeout: timeout, function: 'writePackets');
     final scope = _OperationScope(device, 'writePackets', timeout);
     try {
+      session?._checkActive();
       final platform = FlutterBluePlusPlatform.instance;
       if (platform is BmPacketWriter) {
         final target = BmWriteCharacteristicRequest(
@@ -234,18 +260,22 @@ class BluetoothCharacteristic {
         try {
           await scope.invoke(() {
             transfer = (platform as BmPacketWriter).writePackets(target, frames, timeout);
+            session?._attach(transfer, frames.length);
             return transfer?.done ?? Future<void>.value();
           });
-          if (transfer != null) return;
+          if (transfer != null) return transfer!.completed ?? frames.length;
         } finally {
+          session?._detach();
           transfer?.cancel();
         }
       }
       // Direct backends (BlueZ, Web Bluetooth) and older plugins use the
       // same deadline, without releasing the device between packets.
       for (final frame in frames) {
+        session?._checkActive();
         await _writeLocked(scope, frame, true, false);
       }
+      return frames.length;
     } finally {
       await scope.close();
       mutex.give();

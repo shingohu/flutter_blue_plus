@@ -48,6 +48,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 @interface FlutterBluePlusPlugin ()
 @property(nonatomic) FlutterBasicMessageChannel *dataChannel;
 @property(nonatomic) BOOL dataEnabled;
+@property(nonatomic) BOOL streaming;
 @property(nonatomic) NSMutableDictionary<NSString *, FBPWriteBurst *> *bursts;
 @property(nonatomic, retain) NSObject<FlutterPluginRegistrar> *registrar;
 @property(nonatomic, retain) FlutterMethodChannel *methodChannel;
@@ -155,13 +156,36 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 {
     if ([message isEqual:@0]) {
         self.dataEnabled = YES;
-        reply(@3);
+        reply(self.streaming ? @7 : @3);
         return;
     }
     NSArray *frame = message;
     if (![frame isKindOfClass:[NSArray class]] || frame.count < 3) { reply(nil); return; }
     int op = [frame[0] intValue];
     NSString *remote = frame[1];
+    if (op == 6 && frame.count == 5 && self.streaming) {
+        FBPWriteBurst *burst = self.bursts[remote];
+        NSArray *extra = frame[4];
+        if (![burst.token isEqual:frame[2]] || burst.packets.count != [frame[3] unsignedIntegerValue] ||
+            !extra.count || extra.count > 32 - burst.packets.count) {
+            reply(@NO);
+            return;
+        }
+        NSUInteger max = [self getMaxPayload:burst.peripheral forType:CBCharacteristicWriteWithoutResponse
+                             allowLongWrite:NO];
+        for (FlutterStandardTypedData *packet in extra) {
+            if (packet.data.length > max) { reply(@NO); return; }
+        }
+        // A live burst is paused on CoreBluetooth backpressure. The next
+        // readiness callback drains both the original and the appended packets.
+        // Allocate writable storage only if an append actually arrives.
+        if (![burst.packets isKindOfClass:NSMutableArray.class]) {
+            burst.packets = [burst.packets mutableCopy];
+        }
+        [(NSMutableArray *)burst.packets addObjectsFromArray:extra];
+        reply(@YES);
+        return;
+    }
     if (op == 4) {
         FBPWriteBurst *burst = self.bursts[remote];
         if ([burst.token isEqual:frame[2]]) [self finishBurst:burst error:@"Cancelled"];
@@ -322,6 +346,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
         if ([@"flutterRestart" isEqualToString:call.method])
         {
             self.dataEnabled = NO;
+            self.streaming = [call.arguments isEqual:@2];
             // no adapter?
             if (self.centralManager == nil) {
                 result(@(0)); // no work to do
