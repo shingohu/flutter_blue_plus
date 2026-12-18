@@ -19,7 +19,7 @@ import { ble, connection } from '@kit.ConnectivityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import BleUtils from './BleUtils';
-import { GattSession } from './GattCacheHolder';
+import { GattSession, GattWriteBurst } from './GattCacheHolder';
 import BleGattShared, { ChrFound, GattWriteContext, GattWriteTarget } from './BleGattShared';
 import FlutterBluePlusOhosPlugin from './FlutterBluePlusOhosPlugin';
 
@@ -47,6 +47,83 @@ export default class BleCharacteristicManager {
    */
   constructor(plugin: FlutterBluePlusOhosPlugin) {
     this.plugin = plugin;
+  }
+
+  appendBurst(remote: string, token: number, offset: number, extra: Uint8Array[]): boolean {
+    const burst = this.plugin.gattCache.bursts.get(remote);
+    if (!burst || burst.token !== token || offset !== burst.packets.length ||
+      extra.length === 0 || extra.length > 32 - offset) return false;
+    const max = BleGattShared.getMaxPayload(this.plugin.gattCache.mtuMap, remote,
+      ble.GattWriteType.WRITE_NO_RESPONSE, false);
+    for (const bytes of extra) {
+      if (bytes.length > max) return false;
+    }
+    for (const bytes of extra) burst.packets.push(bytes);
+    return true;
+  }
+
+  cancelBurst(remote: string, token: number): void {
+    const bursts = this.plugin.gattCache.bursts;
+    const burst = bursts.get(remote);
+    if (burst && burst.token === token) {
+      burst.releaseRefill(false);
+      bursts.delete(remote);
+    }
+  }
+
+  async writeBurst(args: Map<string, Object>, packets: Uint8Array[], token: number,
+    timeoutMs: number, result: MethodResult): Promise<void> {
+    const remote = args.get('remote_id') as string;
+    const devices = this.plugin.connectionManager.connectedDevices;
+    const gatt = devices.get(remote);
+    if (!gatt || packets.length < 1 || packets.length > 32) {
+      result.error('writePackets', 'Invalid burst, busy or disconnected', null);
+      return;
+    }
+    const target = new GattWriteTarget(remote, args.get('primary_service_uuid') as string,
+      args.get('service_uuid') as string, args.get('characteristic_uuid') as string, args.get('instance_id') as number);
+    const cache = this.plugin.gattCache;
+    const session = cache.sessionFor(remote, gatt, devices);
+    if (cache.bursts.has(remote)) {
+      result.error('writePackets', 'Device busy', null);
+      return;
+    }
+    const revision = session.servicesRevision;
+    const deadline = Date.now() + timeoutMs;
+    const burst = new GattWriteBurst(token, packets);
+    cache.bursts.set(remote, burst);
+    try {
+      await cache.runGatt(remote, async () => {
+        const services = await cache.servicesFor(session);
+        session.assertCurrent(revision);
+        const characteristic = await this.resolveWriteCharacteristic(target, services, result);
+        const type = ble.GattWriteType.WRITE_NO_RESPONSE;
+        if (!characteristic || !this.checkWriteProperty(characteristic, type, result)) return;
+        for (const packet of packets) {
+          if (!this.validateWritePayload(packet, 1, false, remote, result)) return;
+        }
+        while (burst.sent < packets.length) {
+          const packet = packets[burst.sent];
+          session.assertCurrent(revision);
+          if (cache.bursts.get(remote) !== burst || Date.now() >= deadline) {
+            throw new Error('Burst cancelled or timed out');
+          }
+          characteristic.characteristicValue = BleUtils.typedArrayToBuffer(packet);
+          await gatt.writeCharacteristicValue(characteristic, type);
+          session.assertCurrent(revision);
+          burst.sent++;
+          burst.releaseRefill(true);
+        }
+        if (cache.bursts.get(remote) === burst) cache.bursts.delete(remote);
+        result.success([3, burst.sent, 0, '']);
+      }, session);
+    } catch (e) {
+      const error = e as BusinessError;
+      result.success([3, burst.sent, error.code || -1, error.message || 'Write failed']);
+    } finally {
+      burst.releaseRefill(false);
+      if (cache.bursts.get(remote) === burst) cache.bursts.delete(remote);
+    }
   }
 
   /**
@@ -86,7 +163,9 @@ export default class BleCharacteristicManager {
       const revision = session.servicesRevision;
       // 记录当前配对状态用于诊断；
       // 无需特殊处理 BONDING（鉴权失败由 readCharacteristicWithBondRetry 兜底重试）。
-      BleUtils.log(hilog.LogLevel.DEBUG, `readCharacteristic: bond state: ${connection.getPairState(remoteId)}`);
+      if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
+        BleUtils.log(hilog.LogLevel.DEBUG, `readCharacteristic: bond state: ${connection.getPairState(remoteId)}`);
+      }
       // 优先使用 deviceServicesMap 缓存，cache miss 时才调 getServices()，
       // 对齐 writeCharacteristic 与 BleNotifyManager 的缓存策略。
       let services: ble.GattService[] = await this.plugin.gattCache.servicesFor(session);
@@ -108,7 +187,13 @@ export default class BleCharacteristicManager {
       }
       // readCharacteristic 已判空，赋给非空变量显式收窄类型（避免 as 强转）。
       let readChar: ble.BLECharacteristic = readCharacteristic;
-      this.emitReadResult(remoteId, services, readChar, result);
+      if (data.get('inline_reply') === 1) {
+        const bytes = new Uint8Array(readChar.characteristicValue);
+        if (data.get('short_reply') === 1) result.success(bytes);
+        else result.success([0, bytes, 0, 'GATT_SUCCESS']);
+      } else {
+        this.emitReadResult(remoteId, services, readChar, result);
+      }
     }, session);
   }
 
@@ -308,7 +393,8 @@ export default class BleCharacteristicManager {
         return;
       }
       let ctx = new GattWriteContext(gatt, characteristic, gattServices, target, result, session);
-      await this.executeWriteCharacteristic(ctx, value, writeType);
+      await this.executeWriteCharacteristic(ctx, value, writeType,
+        data.get('inline_reply') === 1, data.get('short_reply') === 1);
       session.assertCurrent(revision);
     }, session);
   }
@@ -397,10 +483,10 @@ export default class BleCharacteristicManager {
    * 仍失败则属于平台限制（如对 GATT 标准服务 0x1800/0x1801 写入），不应重试。
    */
   private async executeWriteCharacteristic(ctx: GattWriteContext,
-    value: Uint8Array, writeType: number): Promise<void> {
+    value: Uint8Array, writeType: number, inline: boolean, shortReply: boolean): Promise<void> {
     // 缓存写入值，回传 OnCharacteristicWritten 时按相同键取回实际写入的字节。
-    let key: string = this.buildWriteChrKey(ctx);
-    this.plugin.gattCache.writeChrMap.set(key, value);
+    const key = inline ? '' : this.buildWriteChrKey(ctx);
+    if (!inline) this.plugin.gattCache.writeChrMap.set(key, value);
     let writeValue: ArrayBuffer = BleUtils.typedArrayToBuffer(value);
     ctx.characteristic.characteristicValue = writeValue;
     try {
@@ -411,7 +497,7 @@ export default class BleCharacteristicManager {
       ctx.session.assertCurrent(ctx.servicesRevision);
       let businessError = e as BusinessError;
       // 写入失败：清理刚缓存的写入值，避免 writeChrMap 残留。
-      this.plugin.gattCache.writeChrMap.delete(key);
+      if (!inline) this.plugin.gattCache.writeChrMap.delete(key);
       BleUtils.log(hilog.LogLevel.ERROR,
         `writeCharacteristic failed: errorCode=${businessError.code}, errmessage=${businessError.message}`);
       ctx.result.error('writeCharacteristic',
@@ -419,7 +505,12 @@ export default class BleCharacteristicManager {
         { errorCode: businessError.code, errorDetails: JSON.stringify(e) });
       return;
     }
-    this.emitWriteChrResponse(ctx);
+    if (inline) {
+      if (shortReply) ctx.result.success(0);
+      else ctx.result.success([0, value, 0, '']);
+    } else {
+      this.emitWriteChrResponse(ctx);
+    }
   }
 
   /**

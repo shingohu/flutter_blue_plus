@@ -90,7 +90,7 @@ same repository ref. Use the app-facing package as the only direct dependency:
 flutter_blue_plus:
   git:
     url: https://github.com/shingohu/flutter_blue_plus.git
-    ref: 2.0.4
+    ref: codex/ble-binary-v2
     path: packages/flutter_blue_plus
 ```
 
@@ -404,6 +404,49 @@ for(BluetoothCharacteristic c in characteristics) {
 await c.write([0x12, 0x34]);
 ```
 
+For a characteristic supporting write without response, use `writePackets` when
+several independently framed packets are ready. Each call accepts 1–32 packets.
+Each packet must fit the negotiated write payload and be at most 512 bytes.
+Await the burst before submitting the next one to bound outstanding data.
+
+```dart
+await c.writePackets([frame1, frame2], timeout: const Duration(seconds: 2));
+```
+
+The plugin snapshots the bytes on entry and holds the operation lock across
+the burst. Native backends can return acknowledgements together. Successful
+packets appear on the write stream in order. Completion indicates local
+acceptance only. A timeout or error can leave some packets sent, so avoid
+automatically resending a burst. After a timeout, reconnect before continuing.
+Keep using `write` when each packet needs a response or a cancellation check.
+
+For a live source of packets, open a bounded session on a connected
+characteristic that supports writes without response. The same payload limits
+apply. The session takes a snapshot when it accepts each packet.
+
+```dart
+Future<void> sendLive(BluetoothCharacteristic c, Stream<List<int>> source) async {
+  final session = c.openWriteSession(maxPendingPackets: 32);
+  try {
+    await for (final packet in source) {
+      while (!session.tryAdd(packet)) {
+        await session.ready;
+      }
+    }
+  } finally {
+    await session.close();
+  }
+}
+```
+
+`pendingPackets` includes in-flight packets. The default limit is 32 and the
+allowed range is 1–256. `add` throws on overflow. `flush()` waits for the queue
+to empty and allows further writes. `close()` stops admission and drains it.
+The operation lock is released between bursts of up to 32 packets. The timeout
+applies per burst. A disconnect, adapter shutdown, service reset or write
+failure ends the session. Observe `done` for asynchronous errors when the source
+can sit idle. Only start a new session once the device is ready again.
+
 **allowLongWrite**: To write large characteristics (up to 512 bytes) regardless of mtu, use `allowLongWrite`:
 
 ```dart
@@ -453,6 +496,27 @@ device.cancelWhenDisconnected(subscription);
 // it will default to **notifications**. This matches how CoreBluetooth works on iOS.
 await characteristic.setNotifyValue(true);
 ```
+
+### Decode incoming packets
+
+Use `decodeValues` for CPU-intensive parsing. Pass a synchronous top-level or
+static function accepting `Uint8List` and returning a sendable result.
+
+```dart
+final decoded = characteristic.decodeValues(parsePacket).listen(
+  handlePacket,
+  onError: handlePacketError,
+);
+device.cancelWhenDisconnected(decoded);
+await characteristic.setNotifyValue(true);
+```
+
+Each native subscription uses one worker isolate. Packets from reads and
+notifications stay in order. Decoder errors appear on the stream and parsing
+continues. Exceeding `maxPendingPackets` (default 64, range 1–4096) ends the
+native stream with an error. Cancel the subscription when finished. Web uses
+synchronous decoding without a worker queue. For lightweight processing,
+`onValueReceived` avoids the extra isolate startup and message copies.
 
 ### Last Value Stream
 

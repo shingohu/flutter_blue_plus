@@ -9,14 +9,18 @@ import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_blue_plus_platform_interface/ble_transport.dart';
 import 'package:flutter_blue_plus_permission/flutter_blue_plus_permission.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_interface.dart';
+
+import 'src/packet_decoder_web.dart' if (dart.library.io) 'src/packet_decoder.dart' as packet_decoder;
 
 export 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_interface.dart'
     show DeviceIdentifier, Guid, LogLevel, PhySupport;
 
 part 'src/bluetooth_characteristic.dart';
+part 'src/bluetooth_write_session.dart';
 part 'src/bluetooth_descriptor.dart';
 part 'src/bluetooth_device.dart';
 part 'src/bluetooth_events.dart';

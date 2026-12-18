@@ -18,7 +18,7 @@ class FlutterBluePlus {
   static final Map<DeviceIdentifier, BmMtuChangedResponse> _mtuValues = {};
   static final Map<DeviceIdentifier, String> _platformNames = {};
   static final Map<DeviceIdentifier, String> _advNames = {};
-  static final Map<DeviceIdentifier, Map<String, List<int>>> _lastChrs = {};
+  static final Map<DeviceIdentifier, _LastValues> _lastChrs = {};
   static final Map<DeviceIdentifier, Map<String, List<int>>> _lastDescs = {};
   static final Map<DeviceIdentifier, List<StreamSubscription>> _deviceSubscriptions = {};
   static final Map<DeviceIdentifier, List<StreamSubscription>> _delayedSubscriptions = {};
@@ -592,8 +592,12 @@ class FlutterBluePlus {
     }
 
     // keep track of adapter states
-    FlutterBluePlusPlatform.instance.onAdapterStateChanged.listen((r) {
+    final adapter = FlutterBluePlusPlatform.instance.onAdapterStateChanged;
+    adapter.listen((r) {
       _adapterStateNow = r.adapterState;
+      if (r.adapterState == BmAdapterStateEnum.off || r.adapterState == BmAdapterStateEnum.turningOff) {
+        _OperationScope._onAdapterOff();
+      }
       if (isScanningNow && r.adapterState != BmAdapterStateEnum.on) {
         _stopScan(invokePlatform: false);
       }
@@ -606,13 +610,15 @@ class FlutterBluePlus {
           });
         }
       }
-    });
+    }, onError: _OperationScope._onStreamError);
+    _OperationScope._adapter = adapter;
 
     // keep track of connection states
-    FlutterBluePlusPlatform.instance.onConnectionStateChanged.listen((r) {
+    final connections = FlutterBluePlusPlatform.instance.onConnectionStateChanged;
+    connections.listen((r) {
       _connectionStates[r.remoteId] = r;
       if (r.connectionState == BmConnectionStateEnum.disconnected) {
-        _OperationScope._needsReconnect.remove(r.remoteId);
+        _OperationScope._onDisconnect(r.remoteId);
         // clear mtu
         _mtuValues.remove(r.remoteId);
 
@@ -644,7 +650,8 @@ class FlutterBluePlus {
           }
         }
       }
-    });
+    }, onError: _OperationScope._onStreamError);
+    _OperationScope._connections = connections;
 
     // keep track of device name
     FlutterBluePlusPlatform.instance.onNameChanged.listen((r) {
@@ -675,17 +682,14 @@ class FlutterBluePlus {
       }
     });
 
-    // keep track of characteristic values
-    _mergeStreams([
-      FlutterBluePlusPlatform.instance.onCharacteristicReceived,
-      FlutterBluePlusPlatform.instance.onCharacteristicWritten
-    ]).listen((r) {
-      if (r.success == true) {
-        String key = "${r.primaryServiceUuid ?? ""}:${r.serviceUuid}:${r.characteristicUuid}:${r.instanceId}";
-        _lastChrs[r.remoteId] ??= {};
-        _lastChrs[r.remoteId]![key] = r.value;
-      }
-    });
+    // Subscribe directly so cache updates need no intermediate async stream.
+    void remember(BmCharacteristicData event) {
+      if (!event.success) return;
+      final values = _lastChrs[event.remoteId] ??= _LastValues();
+      values.put(event);
+    }
+    FlutterBluePlusPlatform.instance.onCharacteristicReceived.listen(remember);
+    FlutterBluePlusPlatform.instance.onCharacteristicWritten.listen(remember);
 
     // keep track of descriptor values
     _mergeStreams(

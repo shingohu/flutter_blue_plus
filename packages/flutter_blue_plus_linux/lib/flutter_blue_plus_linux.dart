@@ -690,7 +690,6 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
         request.characteristicUuid,
         request.instanceId,
       );
-      final service = found.service;
       final characteristic = found.characteristic;
 
       final value = await characteristic.readValue();
@@ -699,13 +698,9 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
         BmCharacteristicData(
           remoteId: device.remoteId,
           primaryServiceUuid: null,
-          serviceUuid: Guid.fromBytes(
-            service.uuid.value,
-          ),
-          characteristicUuid: Guid.fromBytes(
-            characteristic.uuid.value,
-          ),
-          instanceId: _instanceId(device, service, characteristic),
+          serviceUuid: request.serviceUuid,
+          characteristicUuid: request.characteristicUuid,
+          instanceId: request.instanceId,
           value: value,
           success: true,
           errorCode: 0,
@@ -1001,7 +996,6 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
         request.characteristicUuid,
         request.instanceId,
       );
-      final service = found.service;
       final characteristic = found.characteristic;
 
       await characteristic.writeValue(
@@ -1015,13 +1009,9 @@ final class FlutterBluePlusLinux extends FlutterBluePlusPlatform {
         BmCharacteristicData(
           remoteId: device.remoteId,
           primaryServiceUuid: null,
-          serviceUuid: Guid.fromBytes(
-            service.uuid.value,
-          ),
-          characteristicUuid: Guid.fromBytes(
-            characteristic.uuid.value,
-          ),
-          instanceId: _instanceId(device, service, characteristic),
+          serviceUuid: request.serviceUuid,
+          characteristicUuid: request.characteristicUuid,
+          instanceId: request.instanceId,
           value: request.value,
           success: true,
           errorCode: 0,

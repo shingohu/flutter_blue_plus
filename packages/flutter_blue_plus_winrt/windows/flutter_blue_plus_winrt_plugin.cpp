@@ -3,6 +3,8 @@
 #include "flutter_blue_plus_winrt_plugin.h"
 
 #include <flutter/method_channel.h>
+#include <flutter/method_result_functions.h>
+#include <flutter/standard_message_codec.h>
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
 #include <Windows.h>
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <vector>
 #include <exception>
+#include <stdexcept>
 #include <cstdarg>
 #include <chrono>
 
@@ -488,6 +491,12 @@ void FlutterBluePlusWinrtPlugin::RegisterWithRegistrar(
             plugin_pointer->HandleMethodCall(call, std::move(result));
         });
 
+    plugin_pointer->data_ = std::make_unique<flutter::BasicMessageChannel<Value>>(
+        registrar->messenger(), "flutter_blue_plus/data.v1",
+        &flutter::StandardMessageCodec::GetInstance());
+    plugin_pointer->data_->SetMessageHandler([plugin_pointer](const Value& frame, const Reply& reply) {
+        plugin_pointer->HandleData(frame, reply);
+    });
     registrar->AddPlugin(std::move(plugin));
 }
 
@@ -507,6 +516,7 @@ FlutterBluePlusWinrtPlugin::~FlutterBluePlusWinrtPlugin() {
     // They capture a copy of this shared flag and bail out before touching
     // `this`, avoiding use-after-free during teardown.
     *is_alive_ = false;
+    if (data_) data_->SetMessageHandler(nullptr);
     try { watcher_.Stop(); } catch (...) {}
     watcher_.Stopped(stopped_token_);
     watcher_.Received(received_token_);
@@ -662,7 +672,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::HandleAdvertisementAsync(
 
             flutter::EncodableMap response;
             response[flutter::EncodableValue("advertisements")] = flutter::EncodableList{ flutter::EncodableValue(map) };
-            channel_->InvokeMethod("OnScanResponse", std::make_unique<flutter::EncodableValue>(response));
+            Emit("OnScanResponse", response);
         }
     } catch (...) {}
 
@@ -908,7 +918,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ConnectAsync(
                  flutter::EncodableMap connection_state;
                  connection_state[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
                  connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(1);
-                 channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+                 Emit("OnConnectionStateChanged", connection_state);
                  result->Success(flutter::EncodableValue(true));
                  co_return;
             }
@@ -989,7 +999,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ConnectAsync(
                      flutter::EncodableMap connection_state;
                      connection_state[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
                      connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(1);
-                     channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+                     Emit("OnConnectionStateChanged", connection_state);
                  }
                  result->Success(flutter::EncodableValue(true));
                  co_return;
@@ -1043,7 +1053,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ConnectAsync(
                  flutter::EncodableMap connection_state;
                  connection_state[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
                  connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(0);
-                 channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+                 Emit("OnConnectionStateChanged", connection_state);
 
                  result->Success(flutter::EncodableValue(false));
                  co_return;
@@ -1110,7 +1120,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::HandleConnectionStatusAsync(
 
          if (solicited) {
             connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(1);
-            channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+            Emit("OnConnectionStateChanged", connection_state);
          } else {
             Log("Unsolicited connection for %s, closing to prevent unintended auto-reconnect.", remote_id.c_str());
             try { d.Close(); } catch(...) {}
@@ -1150,7 +1160,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::HandleConnectionStatusAsync(
         }
 
         connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(0);
-        channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+        Emit("OnConnectionStateChanged", connection_state);
     }
 
 }
@@ -1230,7 +1240,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::DiscoverServicesAsync(
                 response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
                 response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("GATT_SUCCESS");
                 co_await ui_thread_;
-                channel_->InvokeMethod("OnDiscoveredServices", std::make_unique<flutter::EncodableValue>(response));
+                Emit("OnDiscoveredServices", response);
                 result_ptr->Success(flutter::EncodableValue(true));
                 co_return;
             }
@@ -1265,7 +1275,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::HandleCharacteristicValueAsyn
         response[flutter::EncodableValue("success")] = flutter::EncodableValue(1);
         response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
         response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("GATT_SUCCESS");
-        channel_->InvokeMethod("OnCharacteristicReceived", std::make_unique<flutter::EncodableValue>(response));
+        Emit("OnCharacteristicReceived", response);
     } catch(...) {}
 
 }
@@ -1286,7 +1296,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::HandleMaxPduSizeAsync(
         response[flutter::EncodableValue("success")] = flutter::EncodableValue(1);
         response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
         response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("");
-        channel_->InvokeMethod("OnMtuChanged", std::make_unique<flutter::EncodableValue>(response));
+        Emit("OnMtuChanged", response);
     } catch(...) {}
 
 }
@@ -1404,7 +1414,7 @@ send_event:
     response[flutter::EncodableValue("success")] = flutter::EncodableValue(success_event ? 1 : 0);
     response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(success_event ? 0 : 1);
     response[flutter::EncodableValue("error_string")] = flutter::EncodableValue(error_string);
-    if (channel_) channel_->InvokeMethod("OnDescriptorWritten", std::make_unique<flutter::EncodableValue>(response));
+    if (channel_) Emit("OnDescriptorWritten", response);
 }
 
 winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ReadCharacteristicAsync(flutter::EncodableMap args, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
@@ -1433,6 +1443,17 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ReadCharacteristicAsync(flutt
             else {
                 auto readResult = co_await targetChar.ReadValueAsync(BluetoothCacheMode::Uncached);
                 if (readResult.Status() == GattCommunicationStatus::Success) {
+                    if (args.count(Value("inline_reply"))) {
+                        auto bytes = utils::to_vector(readResult.Value());
+                        co_await ui_thread_;
+                        if (args.count(Value("short_reply"))) {
+                            result_ptr->Success(Value(std::move(bytes)));
+                        } else {
+                            result_ptr->Success(Value(flutter::EncodableList{
+                                Value(0), Value(std::move(bytes)), Value(0), Value("GATT_SUCCESS")}));
+                        }
+                        co_return;
+                    }
                     flutter::EncodableMap response;
                     response[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
                     response[flutter::EncodableValue("service_uuid")] = flutter::EncodableValue(service_uuid_str);
@@ -1443,7 +1464,8 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ReadCharacteristicAsync(flutt
                     response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
                     response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("GATT_SUCCESS");
                     co_await ui_thread_;
-                    channel_->InvokeMethod("OnCharacteristicReceived", std::make_unique<flutter::EncodableValue>(response));
+                    if (!primary_service_uuid_str.empty()) response[Value("primary_service_uuid")] = Value(primary_service_uuid_str);
+                    Emit("OnCharacteristicReceived", response);
                     result_ptr->Success(flutter::EncodableValue(true));
                     co_return;
                 } else { error_msg = "Read failed: " + std::to_string((int)readResult.Status()); }
@@ -1488,6 +1510,16 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WriteCharacteristicAsync(flut
                 auto writeResult = co_await targetChar.WriteValueWithResultAsync(writer.DetachBuffer(), option);
 
                 co_await ui_thread_;
+                if (args.count(Value("inline_reply"))) {
+                    const int status = static_cast<int>(writeResult.Status());
+                    if (status == 0 && args.count(Value("short_reply"))) {
+                        result_ptr->Success(Value(0));
+                    } else {
+                        result_ptr->Success(Value(flutter::EncodableList{Value(0), Value(value),
+                            Value(status), Value(status == 0 ? "GATT_SUCCESS" : "Write failed")}));
+                    }
+                    co_return;
+                }
                 flutter::EncodableMap response;
                 response[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
                 response[flutter::EncodableValue("service_uuid")] = flutter::EncodableValue(service_uuid_str);
@@ -1497,7 +1529,8 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WriteCharacteristicAsync(flut
                 response[flutter::EncodableValue("success")] = flutter::EncodableValue(writeResult.Status() == GattCommunicationStatus::Success ? 1 : 0);
                 response[flutter::EncodableValue("error_code")] = flutter::EncodableValue((int)writeResult.Status());
                 response[flutter::EncodableValue("error_string")] = flutter::EncodableValue(writeResult.Status() == GattCommunicationStatus::Success ? "GATT_SUCCESS" : "Write failed");
-                channel_->InvokeMethod("OnCharacteristicWritten", std::make_unique<flutter::EncodableValue>(response));
+                if (!primary_service_uuid_str.empty()) response[Value("primary_service_uuid")] = Value(primary_service_uuid_str);
+                Emit("OnCharacteristicWritten", response);
                 result_ptr->Success(flutter::EncodableValue(true));
                 co_return;
             }
@@ -1565,7 +1598,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ReadDescriptorAsync(flutter::
                     response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("GATT_SUCCESS");
                     
                     co_await ui_thread_;
-                    channel_->InvokeMethod("OnDescriptorRead", std::make_unique<flutter::EncodableValue>(response));
+                    Emit("OnDescriptorRead", response);
                     result_ptr->Success(flutter::EncodableValue(true));
                     co_return;
                 } else { error_msg = "Read failed: " + std::to_string((int)readResult.Status()); }
@@ -1636,7 +1669,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WriteDescriptorAsync(flutter:
                     response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("GATT_SUCCESS");
                     
                     co_await ui_thread_;
-                    channel_->InvokeMethod("OnDescriptorWritten", std::make_unique<flutter::EncodableValue>(response));
+                    Emit("OnDescriptorWritten", response);
                     result_ptr->Success(flutter::EncodableValue(true));
                     co_return;
                 } else { error_msg = "Write failed: " + std::to_string((int)writeResult.Status()); }
@@ -1654,6 +1687,12 @@ void FlutterBluePlusWinrtPlugin::ClearDeviceResources(std::string remote_id) {
     // access (service discovery / read / write). This function performs no
     // co_await, so holding the lock for its whole body is safe.
     std::lock_guard<std::mutex> cache_lock(gatt_cache_mutex_);
+
+    auto burst = bursts_.find(remote_id);
+    if (burst != bursts_.end()) {
+        burst->second->cancelled = true;
+        bursts_.erase(burst);
+    }
 
     for (auto it = subscribed_characteristics_.begin(); it != subscribed_characteristics_.end(); ) {
         if (it->first.find(remote_id) == 0) {
@@ -1742,7 +1781,7 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::PeriodicConnectionCheck() {
                 flutter::EncodableMap connection_state;
                 connection_state[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id);
                 connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(0); 
-                channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+                Emit("OnConnectionStateChanged", connection_state);
             }
             
             std::vector<BluetoothLEDevice> to_close;
@@ -1764,9 +1803,220 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::PeriodicConnectionCheck() {
     }
 }
 
+void FlutterBluePlusWinrtPlugin::Emit(const std::string& method, const flutter::EncodableMap& args) {
+    if (!data_enabled_) {
+        channel_->InvokeMethod(method, std::make_unique<Value>(args));
+        return;
+    }
+    if (method == "OnCharacteristicReceived" || method == "OnCharacteristicWritten") {
+        const auto primary = args.find(Value("primary_service_uuid"));
+        data_->Send(Value(flutter::EncodableList{
+            Value(method == "OnCharacteristicReceived" ? 1 : 2), args.at(Value("remote_id")),
+            primary == args.end() ? Value() : primary->second, args.at(Value("service_uuid")),
+            args.at(Value("characteristic_uuid")), args.at(Value("instance_id")), args.at(Value("value")),
+            args.at(Value("success")), args.at(Value("error_code")), args.at(Value("error_string"))}));
+    } else {
+        data_->Send(Value(flutter::EncodableList{
+            method == "OnScanResponse" ? Value(3) : Value(method), Value(args)}));
+    }
+}
+
+bool FlutterBluePlusWinrtPlugin::ExpandTarget(const Value& message, flutter::EncodableList& out) {
+    using List = flutter::EncodableList;
+    if (auto bytes = std::get_if<std::vector<uint8_t>>(&message)) {
+        if (bytes->size() < 2) return false;
+        auto it = targets_.find((*bytes)[1]);
+        if (it == targets_.end()) return false;
+        int op = (*bytes)[0];
+        out.push_back(Value(op));
+        out.insert(out.end(), it->second.begin(), it->second.end());
+        if (op == 1) return bytes->size() == 2;
+        if (op != 2 || bytes->size() < 3 || bytes->size() > 515 || (*bytes)[2] > 2) return false;
+        out.emplace_back((*bytes)[2] & 1);
+        out.emplace_back((*bytes)[2] >> 1);
+        out.emplace_back(std::vector<uint8_t>(bytes->begin() + 3, bytes->end()));
+        return true;
+    }
+    auto f = std::get_if<List>(&message);
+    if (!f || f->size() < 3) return false;
+    auto op = std::get_if<int32_t>(&(*f)[0]);
+    auto slot = std::get_if<int32_t>(&(*f)[1]);
+    if (!op || !slot || *slot < 0 || *slot > 255) return false;
+    if (*op == 9 && f->size() == 3) {
+        auto full = std::get_if<List>(&(*f)[2]);
+        if (!full || full->empty()) return false;
+        auto kind = std::get_if<int32_t>(&(*full)[0]);
+        if (!kind || *kind < 1 || *kind > 3 || full->size() != (*kind == 1 ? 6u : 9u)) return false;
+        targets_[*slot] = List(full->begin() + 1, full->begin() + 6);
+        out = *full;
+        return true;
+    }
+    if (*op != 3 || f->size() != 5) return false;
+    auto it = targets_.find(*slot);
+    if (it == targets_.end()) return false;
+    out.emplace_back(3);
+    out.insert(out.end(), it->second.begin(), it->second.end());
+    out.insert(out.end(), f->begin() + 2, f->end());
+    return true;
+}
+
+void FlutterBluePlusWinrtPlugin::HandleData(const Value& message, const Reply& reply) {
+    using List = flutter::EncodableList;
+    if (auto hello = std::get_if<int32_t>(&message); hello && *hello == 0) {
+        data_enabled_ = true;
+        reply(Value(short_replies_ ? 31 : compact_ ? 15 : streaming_ ? 7 : 3));
+        return;
+    }
+    const auto* frame = std::get_if<List>(&message);
+    List expanded;
+    if (compact_ && (!frame || (frame->size() > 1 && std::holds_alternative<int32_t>((*frame)[1])))) {
+        if (!ExpandTarget(message, expanded)) {
+            reply(Value());
+            return;
+        }
+        frame = &expanded;
+    }
+    if (!frame || frame->size() < 3 || !std::holds_alternative<int32_t>(frame->at(0)) ||
+        !std::holds_alternative<std::string>(frame->at(1))) {
+        reply(Value());
+        return;
+    }
+    const auto& f = *frame;
+    const int op = std::get<int32_t>(f[0]);
+    if (op == 6 && streaming_ && f.size() == 5) {
+        bool accepted = false;
+        const auto* extra = std::get_if<List>(&f[4]);
+        const auto* token = std::get_if<int32_t>(&f[2]);
+        const auto* offset = std::get_if<int32_t>(&f[3]);
+        {
+            std::lock_guard<std::mutex> lock(gatt_cache_mutex_);
+            auto it = bursts_.find(std::get<std::string>(f[1]));
+            if (it != bursts_.end() && token && offset && extra && !extra->empty()) {
+                auto& burst = *it->second;
+                std::lock_guard<std::mutex> queue_lock(burst.packets_mutex);
+                if (burst.accepting && !burst.cancelled && burst.token == *token &&
+                    static_cast<size_t>(*offset) == burst.packets.size() &&
+                    extra->size() <= 32 - burst.packets.size()) {
+                    burst.packets.insert(burst.packets.end(), extra->begin(), extra->end());
+                    accepted = true;
+                }
+            }
+        }
+        reply(Value(accepted));
+        return;
+    }
+    if (op == 4) {
+        {
+            std::lock_guard<std::mutex> lock(gatt_cache_mutex_);
+            auto it = bursts_.find(std::get<std::string>(f[1]));
+            if (it != bursts_.end() && std::holds_alternative<int32_t>(f[2]) && std::get<int32_t>(f[2]) == it->second->token) it->second->cancelled = true;
+        }
+        reply(Value(true));
+        return;
+    }
+    if (op < 1 || op > 3 || f.size() != (op == 1 ? 6u : 9u)) {
+        reply(Value());
+        return;
+    }
+    if (op == 3) {
+        WritePacketsAsync(f, reply);
+        return;
+    }
+    flutter::EncodableMap args{{Value("remote_id"), f[1]}, {Value("service_uuid"), f[3]},
+        {Value("characteristic_uuid"), f[4]}, {Value("instance_id"), f[5]}};
+    if (!f[2].IsNull()) args[Value("primary_service_uuid")] = f[2];
+    args[Value("inline_reply")] = Value(true);
+    if (short_replies_) args[Value("short_reply")] = Value(true);
+    auto result = std::make_unique<flutter::MethodResultFunctions<Value>>(
+        [reply](const Value* value) { reply(value ? *value : Value()); },
+        [reply](const std::string& code, const std::string& text, const Value* details) {
+            reply(Value(List{Value(-1), Value(code), Value(text), details ? *details : Value()}));
+        }, [reply]() { reply(Value()); });
+    if (op == 1) {
+        ReadCharacteristicAsync(std::move(args), std::move(result));
+    } else {
+        args[Value("write_type")] = f[6];
+        args[Value("allow_long_write")] = f[7];
+        args[Value("value")] = f[8];
+        WriteCharacteristicAsync(std::move(args), std::move(result));
+    }
+}
+
+winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WritePacketsAsync(flutter::EncodableList f, Reply reply) {
+    using Clock = std::chrono::steady_clock;
+    auto alive = is_alive_;
+    auto ui = ui_thread_;
+    auto burst = std::make_shared<Burst>();
+    const auto& remote = std::get<std::string>(f[1]);
+    int sent = 0;
+    int status = -1;
+    std::string error;
+    try {
+        auto& packets = burst->packets;
+        packets = std::move(std::get<flutter::EncodableList>(f[6]));
+        const auto deadline = Clock::now() + std::chrono::milliseconds(std::get<int32_t>(f[8]));
+        burst->token = std::get<int32_t>(f[7]);
+        if (packets.empty() || packets.size() > 32) throw std::invalid_argument("Invalid packet count");
+        BluetoothLEDevice device = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(devices_mutex_);
+            for (const auto& entry : connected_devices_) {
+                if (entry.first == remote) device = entry.second.as<BluetoothLEDevice>();
+            }
+            if (!device) throw std::runtime_error("Disconnected");
+            std::lock_guard<std::mutex> cache(gatt_cache_mutex_);
+            if (!bursts_.emplace(remote, burst).second) throw std::runtime_error("Busy");
+        }
+        auto characteristic = co_await GetCharacteristicInternalAsync(device, remote,
+            std::get<std::string>(f[3]), std::get<std::string>(f[4]),
+            f[2].IsNull() ? std::string() : std::get<std::string>(f[2]), std::get<int32_t>(f[5]));
+        if (!characteristic) throw std::runtime_error("Characteristic not found");
+        co_await winrt::resume_background();
+        for (;;) {
+            if (!*alive) co_return;
+            std::vector<uint8_t> bytes;
+            {
+                std::lock_guard<std::mutex> lock(burst->packets_mutex);
+                if (static_cast<size_t>(sent) == packets.size()) {
+                    burst->accepting = false;
+                    status = 0;
+                    break;
+                }
+                bytes = std::move(std::get<std::vector<uint8_t>>(packets[sent]));
+            }
+            if (burst->cancelled || Clock::now() >= deadline) throw std::runtime_error("Burst cancelled or timed out");
+            Windows::Storage::Streams::DataWriter writer;
+            writer.WriteBytes(bytes);
+            auto result = co_await characteristic.WriteValueWithResultAsync(
+                writer.DetachBuffer(), GattWriteOption::WriteWithoutResponse);
+            if (result.Status() != GattCommunicationStatus::Success) {
+                status = static_cast<int>(result.Status());
+                error = "Write failed";
+                break;
+            }
+            ++sent;
+        }
+    } catch (const std::exception& e) { error = e.what(); }
+      catch (...) { error = "Write failed"; }
+    co_await ui;
+    if (!*alive) co_return;
+    {
+        std::lock_guard<std::mutex> lock(gatt_cache_mutex_);
+        auto it = bursts_.find(remote);
+        if (it != bursts_.end() && it->second == burst) bursts_.erase(it);
+    }
+    reply(Value(flutter::EncodableList{Value(3), Value(sent), Value(status), Value(error)}));
+}
+
 void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flutter::EncodableValue>& method_call, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
     const auto& method = method_call.method_name();
     if (method == "flutterRestart") {
+        data_enabled_ = false;
+        auto version = std::get_if<int32_t>(method_call.arguments());
+        short_replies_ = version && *version == 4;
+        compact_ = short_replies_ || (version && *version == 3);
+        streaming_ = compact_ || (version && *version == 2);
+        targets_.clear();
         int count = 0;
         watcher_.Stop();
 
@@ -1856,7 +2106,7 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
             ClearDeviceResources(remote_id);
 
             flutter::EncodableMap connection_state; connection_state[flutter::EncodableValue("remote_id")] = flutter::EncodableValue(remote_id); connection_state[flutter::EncodableValue("connection_state")] = flutter::EncodableValue(0); 
-            channel_->InvokeMethod("OnConnectionStateChanged", std::make_unique<flutter::EncodableValue>(connection_state));
+            Emit("OnConnectionStateChanged", connection_state);
         }
         result->Success(flutter::EncodableValue(true)); return;
     }
@@ -1917,7 +2167,7 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
                 response[flutter::EncodableValue("success")] = flutter::EncodableValue(1);
                 response[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
                 response[flutter::EncodableValue("error_string")] = flutter::EncodableValue("");
-                channel_->InvokeMethod("OnMtuChanged", std::make_unique<flutter::EncodableValue>(response));
+                Emit("OnMtuChanged", response);
             }
         }
         result->Success(flutter::EncodableValue(true));
@@ -1983,7 +2233,7 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
             rssi_result[flutter::EncodableValue("success")] = flutter::EncodableValue(1);
             rssi_result[flutter::EncodableValue("error_code")] = flutter::EncodableValue(0);
             rssi_result[flutter::EncodableValue("error_string")] = flutter::EncodableValue("GATT_SUCCESS");
-            channel_->InvokeMethod("OnReadRssi", std::make_unique<flutter::EncodableValue>(rssi_result));
+            Emit("OnReadRssi", rssi_result);
             result->Success(flutter::EncodableValue(true));
         } else result->Error("readRssi", "Invalid arguments");
         return;

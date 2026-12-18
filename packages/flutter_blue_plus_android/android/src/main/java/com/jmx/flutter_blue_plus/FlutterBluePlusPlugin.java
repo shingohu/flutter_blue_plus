@@ -69,6 +69,8 @@ import androidx.core.content.ContextCompat;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
+import io.flutter.plugin.common.BasicMessageChannel;
+import io.flutter.plugin.common.StandardMessageCodec;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.EventChannel;
 import io.flutter.plugin.common.EventChannel.EventSink;
@@ -93,6 +95,15 @@ public class FlutterBluePlusPlugin implements
 
     private Context context;
     private MethodChannel methodChannel;
+    private BasicMessageChannel<Object> dataChannel;
+    private volatile boolean dataEnabled;
+    private volatile boolean streaming;
+    private boolean compact;
+    private boolean shortReplies;
+    private final CompactFrames frames = new CompactFrames();
+    private volatile NotificationBatch pendingNotification;
+    // GATT identity, not device address, fences callbacks from earlier connections.
+    private final Map<BluetoothGatt, Transfer> transfers = new ConcurrentHashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final String NAMESPACE = "flutter_blue_plus";
 
@@ -117,7 +128,8 @@ public class FlutterBluePlusPlugin implements
     private final Map<String, byte[]> mAdvSeen = new ConcurrentHashMap<>();
     private static final byte[] EMPTY_ADV = new byte[0];
     // Only populated from a completed discovery, under mMethodCallMutex.
-    private final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, Integer>> mInstanceIds = new ConcurrentHashMap<>();
+    private final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, CharacteristicIdentity>> mInstanceIds = new ConcurrentHashMap<>();
+    private final Map<BluetoothGatt, ChrFound> lastTargets = new IdentityHashMap<>();
     private final Map<String, Integer> mScanCounts = new ConcurrentHashMap<>();
     private HashMap<String, Object> mScanFilters = new HashMap<String, Object>();
 
@@ -205,6 +217,9 @@ public class FlutterBluePlusPlugin implements
 
         methodChannel = new MethodChannel(flutterPluginBinding.getBinaryMessenger(), NAMESPACE + "/methods");
         methodChannel.setMethodCallHandler(this);
+        dataChannel = new BasicMessageChannel<>(flutterPluginBinding.getBinaryMessenger(),
+                NAMESPACE + "/data.v1", StandardMessageCodec.INSTANCE);
+        dataChannel.setMessageHandler(this::handleData);
 
         IntentFilter filterAdapter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
         this.context.registerReceiver(mBluetoothAdapterStateReceiver, filterAdapter);
@@ -235,13 +250,20 @@ public class FlutterBluePlusPlugin implements
             }
         }
 
-        disconnectAllDevices("onDetachedFromEngine");
+        acquireMutex(mMethodCallMutex);
+        try {
+            disconnectAllDevices("onDetachedFromEngine");
+        } finally {
+            mMethodCallMutex.release();
+        }
 
         context.unregisterReceiver(mBluetoothBondStateReceiver);
         context.unregisterReceiver(mBluetoothPairRequestReceiver);
         context.unregisterReceiver(mBluetoothAdapterStateReceiver);
         context = null;
 
+        dataEnabled = false;
+        dataChannel.setMessageHandler(null);
         methodChannel.setMethodCallHandler(null);
         methodChannel = null;
 
@@ -293,6 +315,270 @@ public class FlutterBluePlusPlugin implements
     // ██       ██   ██  ██       ██
     //  ██████  ██   ██  ███████  ███████
 
+    @SuppressWarnings("deprecation")
+    private String submitWrite(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic,
+                               byte[] value, int writeType) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            int code = gatt.writeCharacteristic(characteristic, value, writeType);
+            return code == BluetoothStatusCodes.SUCCESS ? null :
+                "gatt.writeCharacteristic() returned " + code + " : " + bluetoothStatusString(code);
+        }
+        if (!characteristic.setValue(value)) return "characteristic.setValue() returned false";
+        characteristic.setWriteType(writeType);
+        return gatt.writeCharacteristic(characteristic) ? null : "gatt.writeCharacteristic() returned false";
+    }
+
+    // Use the existing validation and lookup under mMethodCallMutex. The
+    // messenger reply remains open until the actual read/write callback.
+    private final class Transfer implements Result {
+        final BasicMessageChannel.Reply<Object> reply;
+        final int op;
+        final boolean shortReply = shortReplies;
+        boolean interrupted;
+        final List<byte[]> packets = new ArrayList<>();
+        private static final int REFILL_THRESHOLD = 4;
+        private BasicMessageChannel.Reply<Object> refill;
+        int id;
+        int completed;
+        long deadline;
+        BluetoothGattCharacteristic target;
+
+        Transfer(int op, BasicMessageChannel.Reply<Object> reply) {
+            this.op = op;
+            this.reply = reply;
+        }
+
+        boolean append(int token, int offset, List<?> extra, int maxLength) {
+            if (op != 3 || token != id || packets.size() != offset ||
+                extra.isEmpty() || extra.size() > 32 - offset) return false;
+            for (Object packet : extra) {
+                if (!(packet instanceof byte[]) || ((byte[]) packet).length > maxLength) return false;
+            }
+            for (Object packet : extra) packets.add((byte[]) packet);
+            return true;
+        }
+
+        // Admission never stalls the GATT pump. When it already has enough
+        // packets, let Dart combine subsequent arrivals until four remain.
+        // Only the original burst reply commits a completed prefix.
+        boolean deferRefill(BasicMessageChannel.Reply<Object> response) {
+            if (!shortReply || refill != null || packets.size() == 32 ||
+                    packets.size() - completed <= REFILL_THRESHOLD) return false;
+            refill = response;
+            return true;
+        }
+
+        void releaseRefill(boolean active) {
+            if (refill == null || (active && packets.size() - completed > REFILL_THRESHOLD)) return;
+            BasicMessageChannel.Reply<Object> response = refill;
+            refill = null;
+            try {
+                response.reply(active);
+            } catch (RuntimeException e) {
+                // A lost flow-control reply cannot undo a submitted GATT write.
+                log(LogLevel.ERROR, "Could not send refill reply: " + e);
+            }
+        }
+
+        void begin(BluetoothGatt gatt, BluetoothGattCharacteristic target) {
+            this.target = target;
+            transfers.put(gatt, this);
+        }
+
+        @Override public void success(Object value) { reply.reply(value); }
+        @Override public void notImplemented() { reply.reply(null); }
+        @Override public void error(String code, String message, Object details) {
+            reply.reply(Arrays.asList(-1, code, message, details));
+        }
+    }
+
+    // Platform-thread tables. Entries are addresses, never BluetoothGatt
+    // references. Both directions replace a slot in the same FIFO as its uses.
+    private static final class CompactFrames {
+        final Object[][] targets = new Object[256][];
+        final CharacteristicIdentity[] sources = new CharacteristicIdentity[256];
+        int next;
+
+        void clear() {
+            Arrays.fill(targets, null);
+            Arrays.fill(sources, null);
+            next = 0;
+        }
+
+        List<?> expand(Object message) {
+            if (message instanceof byte[]) {
+                byte[] bytes = (byte[]) message;
+                if (bytes.length < 2) throw new IllegalArgumentException("Missing header");
+                Object[] t = targets[bytes[1] & 255];
+                if (t == null) throw new IllegalArgumentException("Unknown BLE handle");
+                if (bytes[0] == 1 && bytes.length == 2)
+                    return Arrays.asList(1, t[0], t[1], t[2], t[3], t[4]);
+                if (bytes[0] != 2 || bytes.length < 3 || bytes.length > 515 ||
+                    (bytes[2] & 255) > 2) throw new IllegalArgumentException("Invalid compact write");
+                return Arrays.asList(2, t[0], t[1], t[2], t[3], t[4],
+                    bytes[2] & 1, bytes[2] >> 1, Arrays.copyOfRange(bytes, 3, bytes.length));
+            }
+            List<?> f = (List<?>) message;
+            if (f.get(0).equals(9) && f.size() == 3) {
+                List<?> full = (List<?>) f.get(2);
+                int op = (int) full.get(0);
+                if (op < 1 || op > 3 || full.size() != (op == 1 ? 6 : 9))
+                    throw new IllegalArgumentException("Invalid BLE registration");
+                targets[(int) f.get(1)] = full.subList(1, 6).toArray();
+                return full;
+            }
+            if (f.get(0).equals(3) && f.size() == 5 && f.get(1) instanceof Integer) {
+                Object[] t = targets[(int) f.get(1)];
+                if (t == null) throw new IllegalArgumentException("Unknown BLE handle");
+                return Arrays.asList(3, t[0], t[1], t[2], t[3], t[4], f.get(2), f.get(3), f.get(4));
+            }
+            return f;
+        }
+
+        Object notification(String remote, NotificationBatch batch) {
+            CharacteristicIdentity id = batch.id;
+            int slot = id.rxSlot;
+            if (slot < 0 || sources[slot] != id) {
+                slot = id.rxSlot = next;
+                next = (next + 1) & 255;
+                sources[slot] = id;
+                List<Object> first = new ArrayList<>(batch.frame(remote));
+                first.add(slot);
+                return first;
+            }
+            if (batch.values != null) return Arrays.asList(7, slot, batch.values);
+            byte[] packet = new byte[2 + batch.first.length];
+            packet[0] = 5;
+            packet[1] = (byte) slot;
+            System.arraycopy(batch.first, 0, packet, 2, batch.first.length);
+            return packet;
+        }
+    }
+
+    private void handleData(Object message, BasicMessageChannel.Reply<Object> reply) {
+        if (Integer.valueOf(0).equals(message)) {
+            dataEnabled = true;
+            reply.reply(shortReplies ? 31 : compact ? 15 : streaming ? 7 : 3);
+            return;
+        }
+        try {
+            List<?> frame = compact ? frames.expand(message) : (List<?>) message;
+            int op = (int) frame.get(0);
+            String remote = (String) frame.get(1);
+            if (op == 4 || op == 6) {
+                boolean accepted = false;
+                acquireMutex(mMethodCallMutex);
+                try {
+                    BluetoothGatt gatt = mConnectedDevices.get(remote);
+                    Transfer t = gatt == null ? null : transfers.get(gatt);
+                    if (op == 6) {
+                        accepted = streaming && t != null && t.append((int) frame.get(2), (int) frame.get(3),
+                            (List<?>) frame.get(4), getMaxPayload(remote,
+                                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE, false));
+                        if (accepted && t.deferRefill(reply)) return;
+                    } else if (t != null && t.op == 3 && t.id == (int) frame.get(2)) {
+                        abortTransfer(gatt);
+                    }
+                } finally {
+                    mMethodCallMutex.release();
+                }
+                reply.reply(op == 4 || accepted);
+                return;
+            }
+            if (op < 1 || op > 3) throw new IllegalArgumentException();
+            Transfer t = new Transfer(op, reply);
+            HashMap<String, Object> args = new HashMap<>();
+            args.put("remote_id", remote);
+            args.put("primary_service_uuid", frame.get(2));
+            args.put("service_uuid", frame.get(3));
+            args.put("characteristic_uuid", frame.get(4));
+            args.put("instance_id", frame.get(5));
+            if (op == 3) {
+                List<?> packets = (List<?>) frame.get(6);
+                if (packets.isEmpty() || packets.size() > 32) throw new IllegalArgumentException();
+                for (Object packet : packets) t.packets.add((byte[]) packet);
+                t.id = (int) frame.get(7);
+                t.deadline = android.os.SystemClock.elapsedRealtime() + (int) frame.get(8);
+            } else if (op == 2) {
+                t.packets.add((byte[]) frame.get(8));
+            }
+            if (op != 1) {
+                args.put("write_type", op == 3 ? 1 : frame.get(6));
+                args.put("allow_long_write", op == 3 ? 0 : frame.get(7));
+                args.put("value", t.packets.get(0));
+            }
+            onMethodCall(new MethodCall(op == 1 ? "readCharacteristic" : "writeCharacteristic", args), t);
+        } catch (RuntimeException e) {
+            reply.reply(Arrays.asList(-1, "transport", e.toString(), null));
+        }
+    }
+
+    // Only a submitted single operation can lose its callback to a lifecycle
+    // change. The Dart operation already owns the disconnect/adapter listeners
+    // and deadline. Do not let this reply race them as a write failure.
+    private void interruptTransfer(BluetoothGatt gatt, String reason) {
+        Transfer t = transfers.get(gatt);
+        if (t == null) return;
+        if (t.op == 3) {
+            abortTransfer(gatt);
+        } else if (!t.interrupted) {
+            // Keep the target until its callback or final disconnect. Otherwise
+            // a late callback could escape through the legacy event path.
+            t.interrupted = true;
+            t.error("gattInterrupted", reason, 0);
+        }
+    }
+
+    private void abortTransfer(BluetoothGatt gatt) {
+        Transfer t = transfers.remove(gatt);
+        if (t != null && !t.interrupted) {
+            t.releaseRefill(false);
+            t.error("transport", t.op == 3 ? "GATT session ended" : "Engine stopped", t.completed);
+        }
+    }
+
+    // Called under mMethodCallMutex. Advance only on a successful callback.
+    private boolean completeTransfer(BluetoothGatt gatt, BluetoothGattCharacteristic c,
+                                     boolean read, byte[] value, int status) {
+        Transfer t = transfers.get(gatt);
+        if (t == null || t.target != c || (t.op == 1) != read) return false;
+        if (t.op != 3) {
+            transfers.remove(gatt);
+            if (t.interrupted) return true;
+            if (t.shortReply && status == BluetoothGatt.GATT_SUCCESS) {
+                // The messenger correlates this reply. Dart already owns the
+                // exact write snapshot, including for writes without response.
+                t.success(read ? (value == null ? EMPTY_ADV : value) : 0);
+            } else {
+                byte[] data = read ? value : t.packets.get(0);
+                t.success(Arrays.asList(0, data == null ? EMPTY_ADV : data, status, gattErrorString(status)));
+            }
+            return true;
+        }
+        String error = gattErrorString(status);
+        if (status == 0 && ++t.completed < t.packets.size()) {
+            if (android.os.SystemClock.elapsedRealtime() >= t.deadline) {
+                error = "writePackets timed out";
+            } else {
+                try {
+                    error = submitWrite(gatt, c, t.packets.get(t.completed),
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                    if (error == null) {
+                        t.releaseRefill(true);
+                        return true;
+                    }
+                } catch (RuntimeException e) {
+                    error = e.toString();
+                }
+            }
+            status = -1;
+        }
+        transfers.remove(gatt);
+        t.releaseRefill(false);
+        t.success(Arrays.asList(3, t.completed, status, error));
+        return true;
+    }
+
     @Override
     @SuppressWarnings({"deprecation", "unchecked"}) // needed for compatibility, type safety uses bluetooth_msgs.dart
     public void onMethodCall(@NonNull MethodCall call,
@@ -327,6 +613,12 @@ public class FlutterBluePlusPlugin implements
 
                 case "flutterRestart":
                 {
+                    dataEnabled = false;
+                    shortReplies = Integer.valueOf(4).equals(call.arguments);
+                    compact = shortReplies || Integer.valueOf(3).equals(call.arguments);
+                    streaming = compact || Integer.valueOf(2).equals(call.arguments);
+                    frames.clear();
+                    pendingNotification = null;
                     // no adapter?
                     if (mBluetoothAdapter == null) {
                         result.success(0); // no work to do
@@ -818,6 +1110,7 @@ public class FlutterBluePlusPlugin implements
 
                     // disconnect
                     gatt.disconnect();
+                    interruptTransfer(gatt, "Local disconnect");
 
                     // was connecting?
                     if (mCurrentlyConnectingDevices.get(remoteId) != null) {
@@ -857,6 +1150,7 @@ public class FlutterBluePlusPlugin implements
                     }
 
                     // discover services
+                    lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
                     if(gatt.discoverServices() == false) {
                         result.error("discoverServices", "gatt.discoverServices() returned false", null);
@@ -885,8 +1179,12 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
+                    if (transfers.containsKey(gatt)) {
+                        result.error(call.method, "GATT operation in progress", null);
+                        break;
+                    }
                     // find characteristic
-                    ChrFound found = locateCharacteristic(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
+                    ChrFound found = locateDataTarget(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
                     if (found.error != null) {
                         result.error("readCharacteristic", found.error, null);
                         break;
@@ -908,7 +1206,11 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
-                    result.success(true);
+                    if (result instanceof Transfer) {
+                        ((Transfer) result).begin(gatt, characteristic);
+                    } else {
+                        result.success(true);
+                    }
                     break;
                 }
 
@@ -936,8 +1238,12 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
+                    if (transfers.containsKey(gatt)) {
+                        result.error(call.method, "GATT operation in progress", null);
+                        break;
+                    }
                     // find characteristic
-                    ChrFound found = locateCharacteristic(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
+                    ChrFound found = locateDataTarget(gatt, primaryServiceUuid, serviceUuid, characteristicUuid, instanceId);
                     if (found.error != null) {
                         result.error("writeCharacteristic", found.error, null);
                         break;
@@ -971,41 +1277,29 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
-                    // remember the data we are writing
-                    if (primaryServiceUuid == null) {primaryServiceUuid = "";}
-                    String key = remoteId + ":" + primaryServiceUuid + ":" + serviceUuid + ":" + 
-                        characteristicUuid + ":" + instanceId;
-                    mWriteChr.put(key, value);
-
-                    // write characteristic
-                    if (Build.VERSION.SDK_INT >= 33) { // Android 13 (August 2022)
-
-                        int rv = gatt.writeCharacteristic(characteristic, value, writeType);
-
-                        if (rv != BluetoothStatusCodes.SUCCESS) {
-                            String s = "gatt.writeCharacteristic() returned " + rv + " : " + bluetoothStatusString(rv);
-                            result.error("writeCharacteristic", s, null);
-                            return;
-                        }
-
-                    } else {
-                        // set value
-                        if(!characteristic.setValue(value)) {
-                            result.error("writeCharacteristic", "characteristic.setValue() returned false", null);
-                            break;
-                        }
-
-                        // Write type
-                        characteristic.setWriteType(writeType);
-
-                        // Write Char
-                        if(!gatt.writeCharacteristic(characteristic)){
-                            result.error("writeCharacteristic", "gatt.writeCharacteristic() returned false", null);
-                            break;
+                    if (result instanceof Transfer) {
+                        Transfer transfer = (Transfer) result;
+                        for (byte[] packet : transfer.packets) {
+                            if (packet.length > maxLen) {
+                                result.error(call.method, "packet exceeds maximum payload", null);
+                                return;
+                            }
                         }
                     }
-
-                    result.success(true);
+                    String error = submitWrite(gatt, characteristic, value, writeType);
+                    if (error != null) {
+                        result.error(call.method, error, null);
+                        break;
+                    }
+                    if (result instanceof Transfer) {
+                        ((Transfer) result).begin(gatt, characteristic);
+                    } else {
+                        if (primaryServiceUuid == null) primaryServiceUuid = "";
+                        String key = remoteId + ":" + primaryServiceUuid + ":" + serviceUuid + ":" +
+                            characteristicUuid + ":" + instanceId;
+                        mWriteChr.put(key, value);
+                        result.success(true);
+                    }
                     break;
                 }
 
@@ -1480,6 +1774,7 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
+                    lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
                     refreshMethod.invoke(gatt);
 
@@ -1705,11 +2000,23 @@ public class FlutterBluePlusPlugin implements
         return matches;
     }
 
+    private static final class CharacteristicIdentity {
+        final String primary, service, characteristic;
+        final int instance;
+        int rxSlot = -1;
+        CharacteristicIdentity(HashMap<String, Object> fields, int instance) {
+            this.primary = (String) fields.get("primary_service_uuid");
+            this.service = (String) fields.get("service_uuid");
+            this.characteristic = (String) fields.get("characteristic_uuid");
+            this.instance = instance;
+        }
+    }
+
     private int getInstanceId(BluetoothGatt gatt, BluetoothGattCharacteristic target,
                               BluetoothGattService primaryService) {
-        Map<BluetoothGattCharacteristic, Integer> ids = mInstanceIds.get(gatt);
-        Integer cached = ids == null ? null : ids.get(target);
-        if (cached != null) return cached;
+        Map<BluetoothGattCharacteristic, CharacteristicIdentity> ids = mInstanceIds.get(gatt);
+        CharacteristicIdentity cached = ids == null ? null : ids.get(target);
+        if (cached != null) return cached.instance;
         BluetoothGattService service = target.getService();
         if (service == null) return 0;
 
@@ -1734,6 +2041,20 @@ public class FlutterBluePlusPlugin implements
         return 0;
     }
 
+
+    private ChrFound locateDataTarget(BluetoothGatt gatt, String primary, String service,
+                                      String characteristic, int instance) {
+        Map<BluetoothGattCharacteristic, CharacteristicIdentity> index = mInstanceIds.get(gatt);
+        ChrFound last = lastTargets.get(gatt);
+        if (last != null && index != null) {
+            CharacteristicIdentity id = index.get(last.characteristic);
+            if (id != null && id.instance == instance && java.util.Objects.equals(id.primary, primary)
+                    && id.service.equals(service) && id.characteristic.equals(characteristic)) return last;
+        }
+        ChrFound result = locateCharacteristic(gatt, primary, service, characteristic, instance);
+        if (index != null && result.error == null) lastTargets.put(gatt, result);
+        return result;
+    }
 
     private ChrFound locateCharacteristic(BluetoothGatt gatt,
                                         String primaryServiceUuid,
@@ -1864,7 +2185,6 @@ public class FlutterBluePlusPlugin implements
 
         // request disconnections
         for (BluetoothGatt gatt : allDevices.values()) {
-
             if (func == "adapterTurnOff") {
 
                 // Note:
@@ -1877,6 +2197,7 @@ public class FlutterBluePlusPlugin implements
 
             } else {
 
+                abortTransfer(gatt);
                 String remoteId = gatt.getDevice().getAddress();
 
                 // disconnect
@@ -1890,6 +2211,7 @@ public class FlutterBluePlusPlugin implements
             }
         }
 
+        lastTargets.clear();
         mInstanceIds.clear();
         mConnectedDevices.clear();
         mCurrentlyConnectingDevices.clear();
@@ -2340,7 +2662,10 @@ public class FlutterBluePlusPlugin implements
                 if(newState == BluetoothProfile.STATE_DISCONNECTED) {
 
                     // remove from connected devices
+                    lastTargets.remove(gatt);
                     mInstanceIds.remove(gatt);
+                    interruptTransfer(gatt, "Disconnected");
+                    transfers.remove(gatt);
                     mConnectedDevices.remove(remoteId);
 
                     // remove from currently connecting devices
@@ -2381,6 +2706,7 @@ public class FlutterBluePlusPlugin implements
         {
             runWithCurrentGatt(gatt, () -> {
                 LogLevel level = status == 0 ? LogLevel.DEBUG : LogLevel.ERROR;
+                lastTargets.remove(gatt);
                 mInstanceIds.remove(gatt);
                 if (status == BluetoothGatt.GATT_SUCCESS) mInstanceIds.put(gatt, new IdentityHashMap<>());
                 log(level, "onServicesDiscovered:");
@@ -2409,30 +2735,58 @@ public class FlutterBluePlusPlugin implements
 
         @Override
         public void onServiceChanged(BluetoothGatt gatt) {
-            runWithCurrentGatt(gatt, () -> mInstanceIds.remove(gatt));
+            runWithCurrentGatt(gatt, () -> {
+                lastTargets.remove(gatt);
+                mInstanceIds.remove(gatt);
+                interruptTransfer(gatt, "Services changed");
+            });
         }
 
         // called for both notifications & reads
-        public void onCharacteristicReceived(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value, int status)
+        private void onCharacteristicReceived(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value, int status, boolean read)
         {
             runWithCurrentGatt(gatt, () -> {
-                // https://www.bluetooth.com/wp-content/uploads/Files/Specification/Assigned_Numbers.html
-                String serviceUuid = uuidStr(characteristic.getService().getUuid());
-                String characteristicUuid = uuidStr(characteristic.getUuid());
+                if (read && completeTransfer(gatt, characteristic, true, value, status)) return;
+                Map<BluetoothGattCharacteristic, CharacteristicIdentity> index = mInstanceIds.get(gatt);
+                CharacteristicIdentity id = index == null ? null : index.get(characteristic);
+                String serviceUuid = id != null ? id.service : uuidStr(characteristic.getService().getUuid());
+                String characteristicUuid = id != null ? id.characteristic : uuidStr(characteristic.getUuid());
 
                 // Generic Attribute service 0x1801
                 if (serviceUuid.equals("1801")) {
 
                     // Service Changed 0x2A05
                     if (characteristicUuid.equals("2a05")) {
+                        lastTargets.remove(gatt);
                         mInstanceIds.remove(gatt);
+                        interruptTransfer(gatt, "Services changed");
                         HashMap<String, Object> response = bmBluetoothDevice(gatt.getDevice());
                         invokeMethodUIThread("OnServicesReset", response, gatt);
                     }
                 }
 
                 // has associated primary service?
-                BluetoothGattService primaryService = getPrimaryService(gatt, characteristic);
+                BluetoothGattService primaryService = dataEnabled && id != null ? null : getPrimaryService(gatt, characteristic);
+
+                if (dataEnabled) {
+                    String primary = id != null ? id.primary : primaryService == null ? null : uuidStr(primaryService.getUuid());
+                    int instance = id != null ? id.instance : getInstanceId(gatt, characteristic, primaryService);
+                    if (streaming && !read && id != null && value != null && index == mInstanceIds.get(gatt)) {
+                        postNotification(gatt, index, id, value);
+                        return;
+                    }
+                    pendingNotification = null;
+                    List<Object> event = Arrays.asList(read ? 1 : 5, gatt.getDevice().getAddress(),
+                            primary, serviceUuid, characteristicUuid, instance,
+                            value == null ? EMPTY_ADV : value, status == 0 ? 1 : 0, status, gattErrorString(status));
+                    mainHandler.post(() -> runWithCurrentGatt(gatt, () -> {
+                        if (dataEnabled && (index == null || mInstanceIds.get(gatt) == index ||
+                                ("1801".equals(serviceUuid) && "2a05".equals(characteristicUuid)))) {
+                            dataChannel.send(event);
+                        }
+                    }));
+                    return;
+                }
 
                 // see: BmCharacteristicData
                 HashMap<String, Object> response = new HashMap<>();
@@ -2462,7 +2816,7 @@ public class FlutterBluePlusPlugin implements
                 log(level, "onCharacteristicChanged:");
                 log(level, "  chr: " + uuidStr(characteristic.getUuid()));
             }
-            onCharacteristicReceived(gatt, characteristic, value, BluetoothGatt.GATT_SUCCESS);
+            onCharacteristicReceived(gatt, characteristic, value, BluetoothGatt.GATT_SUCCESS, false);
         }
 
         @Override
@@ -2476,7 +2830,7 @@ public class FlutterBluePlusPlugin implements
                 log(level, "  chr: " + uuidStr(characteristic.getUuid()));
                 log(level, "  status: " + gattErrorString(status) + " (" + status + ")");
             }
-            onCharacteristicReceived(gatt, characteristic, value, status);
+            onCharacteristicReceived(gatt, characteristic, value, status, true);
         }
 
         @Override
@@ -2490,6 +2844,7 @@ public class FlutterBluePlusPlugin implements
                     log(level, "  status: " + gattErrorString(status) + " (" + status + ")");
                 }
 
+                if (completeTransfer(gatt, characteristic, false, null, status)) return;
                 // For "writeWithResponse", onCharacteristicWrite is called after the remote sends back a write response.
                 // For "writeWithoutResponse", onCharacteristicWrite is called as long as there is still space left
                 // in android's internal buffer. When the buffer is full, it delays calling onCharacteristicWrite
@@ -2847,8 +3202,8 @@ public class FlutterBluePlusPlugin implements
         map.put("service_uuid", uuidStr(characteristic.getService().getUuid()));
         map.put("characteristic_uuid", uuidStr(characteristic.getUuid()));
         int instanceId = getInstanceId(gatt, characteristic, primaryService);
-        Map<BluetoothGattCharacteristic, Integer> ids = mInstanceIds.get(gatt);
-        if (ids != null) ids.put(characteristic, instanceId);
+        Map<BluetoothGattCharacteristic, CharacteristicIdentity> ids = mInstanceIds.get(gatt);
+        if (ids != null) ids.put(characteristic, new CharacteristicIdentity(map, instanceId));
         map.put("instance_id", instanceId);
         map.put("descriptors", descriptors);
         map.put("properties", bmCharacteristicProperties(characteristic.getProperties()));
@@ -3001,21 +3356,78 @@ public class FlutterBluePlusPlugin implements
         }
     }
 
-    private void invokeMethodUIThread(final String method, HashMap<String, Object> data, BluetoothGatt gatt)
-    {
-        // A callback may be current on the binder thread, then become obsolete
-        // while queued on the UI thread. Recheck immediately before sending.
+    // Accessed under mMethodCallMutex. Only merge adjacent packets waiting
+    // for the first UI post. Never wait on a fill timer or merge across events.
+    private static final class NotificationBatch {
+        final CharacteristicIdentity id;
+        final byte[] first;
+        List<byte[]> values;
+
+        NotificationBatch(CharacteristicIdentity id, byte[] first) {
+            this.id = id;
+            this.first = first;
+        }
+
+        boolean append(CharacteristicIdentity next, byte[] value) {
+            if (id != next) return false;
+            if (values == null) {
+                values = new ArrayList<>(16);
+                values.add(first);
+            }
+            if (values.size() >= 16) return false;
+            values.add(value);
+            return true;
+        }
+
+        List<Object> frame(String remote) {
+            if (values == null) {
+                return Arrays.asList(5, remote, id.primary, id.service, id.characteristic,
+                    id.instance, first, 1, 0, gattErrorString(0));
+            }
+            return Arrays.asList(7, remote, id.primary, id.service, id.characteristic,
+                id.instance, values, gattErrorString(0));
+        }
+    }
+
+    private synchronized void postNotification(BluetoothGatt gatt,
+            Map<BluetoothGattCharacteristic, CharacteristicIdentity> index, CharacteristicIdentity id, byte[] value) {
+        if (pendingNotification != null && pendingNotification.append(id, value)) return;
+        NotificationBatch batch = new NotificationBatch(id, value);
+        pendingNotification = batch;
         mainHandler.post(() -> runWithCurrentGatt(gatt, () -> {
-            if (methodChannel != null) methodChannel.invokeMethod(method, data);
+            if (pendingNotification == batch) pendingNotification = null;
+            if (dataEnabled && streaming && mInstanceIds.get(gatt) == index) {
+                String remote = gatt.getDevice().getAddress();
+                dataChannel.send(compact ? frames.notification(remote, batch) : batch.frame(remote));
+            }
         }));
     }
 
-    private void invokeMethodUIThread(final String method, HashMap<String, Object> data)
+    private void sendEvent(String method, Object data) {
+        if (dataEnabled) {
+            dataChannel.send(Arrays.asList("OnScanResponse".equals(method) ? 3 : method, data));
+        } else {
+            methodChannel.invokeMethod(method, data);
+        }
+    }
+
+    private synchronized void invokeMethodUIThread(final String method, HashMap<String, Object> data, BluetoothGatt gatt)
     {
+        pendingNotification = null;
+        // A callback may be current on the binder thread, then become obsolete
+        // while queued on the UI thread. Recheck immediately before sending.
+        mainHandler.post(() -> runWithCurrentGatt(gatt, () -> {
+            if (methodChannel != null) sendEvent(method, data);
+        }));
+    }
+
+    private synchronized void invokeMethodUIThread(final String method, HashMap<String, Object> data)
+    {
+        pendingNotification = null;
         mainHandler.post(() -> {
             //Could already be teared down at this moment
             if (methodChannel != null) {
-                methodChannel.invokeMethod(method, data);
+                sendEvent(method, data);
             } else {
                 log(LogLevel.WARNING, "invokeMethodUIThread: tried to call method on closed channel: " + method);
             }

@@ -76,8 +76,7 @@ class BluetoothCharacteristic {
   ///   - anytime a notification arrives (if subscribed)
   ///   - when the device is disconnected it is cleared
   List<int> get lastValue {
-    String key = "${primaryServiceUuid ?? ""}:$serviceUuid:$characteristicUuid:$instanceId";
-    return FlutterBluePlus._lastChrs[remoteId]?[key] ?? [];
+    return FlutterBluePlus._lastChrs[remoteId]?.get(this) ?? [];
   }
 
   /// this stream emits values:
@@ -95,6 +94,15 @@ class BluetoothCharacteristic {
   ///   - anytime a notification arrives (if subscribed)
   Stream<List<int>> get onValueReceived => _receivedValues.stream(this);
 
+  /// Decode CPU-intensive packets off the UI isolate on native platforms.
+  /// Use a synchronous, sendable top-level or static function. Results are
+  /// delivered in order. Cancel the subscription to release the worker.
+  /// Overflow closes the stream with an error. Web decodes synchronously.
+  Stream<T> decodeValues<T>(T Function(Uint8List) decode, {int maxPendingPackets = 64}) {
+    RangeError.checkValueInInterval(maxPendingPackets, 1, 4096, 'maxPendingPackets');
+    return packet_decoder.decodeValues(onValueReceived, decode, maxPendingPackets);
+  }
+
   /// return true if we're subscribed to this characteristic
   ///   -  you can subscribe using setNotifyValue(true)
   bool get isNotifying {
@@ -108,6 +116,13 @@ class BluetoothCharacteristic {
     var hasIndicate = cccd.lastValue.isNotEmpty && (cccd.lastValue[0] & 0x02) > 0;
     return hasNotify || hasIndicate;
   }
+
+  bool _matches(BmCharacteristicData event) =>
+      event.remoteId == remoteId &&
+      event.primaryServiceUuid == primaryServiceUuid &&
+      event.serviceUuid == serviceUuid &&
+      event.characteristicUuid == characteristicUuid &&
+      event.instanceId == instanceId;
 
   /// read a characteristic
   Future<List<int>> read({Duration timeout = const Duration(seconds: 15)}) async {
@@ -134,21 +149,18 @@ class BluetoothCharacteristic {
         instanceId: instanceId,
       );
 
-      // Start listening now, before invokeMethod, to ensure we don't miss the response
-      Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnReceivedStream ??=
-          FlutterBluePlusPlatform.instance.onCharacteristicReceived.where((p) =>
-              p.remoteId == remoteId &&
-              p.primaryServiceUuid == primaryServiceUuid &&
-              p.serviceUuid == serviceUuid &&
-              p.characteristicUuid == characteristicUuid &&
-              p.instanceId == instanceId)));
-
-      // invoke
-      await scope.invoke(
-          () => FlutterBluePlus._invokePlatform(() => FlutterBluePlusPlatform.instance.readCharacteristic(request)));
-
-      // wait for response
-      BmCharacteristicData response = await scope.wait(futureResponse);
+      final platform = FlutterBluePlusPlatform.instance;
+      final inline = platform is BmInlineTransport ? (platform as BmInlineTransport).inlineTransport : null;
+      final BmCharacteristicData response;
+      if (inline != null) {
+        response = await scope.invoke(() => inline.readInline(request));
+      } else {
+        // A separate event can precede the method's return.
+        final pending = scope.first(_cachedOnReceivedStream ??=
+            platform.onCharacteristicReceived.where((event) => !event.isNotification && _matches(event)));
+        await scope.invoke(() => FlutterBluePlus._invokePlatform(() => platform.readCharacteristic(request)));
+        response = await scope.wait(pending);
+      }
 
       // failed?
       if (!response.success) {
@@ -157,6 +169,8 @@ class BluetoothCharacteristic {
 
       // set return value
       responseValue = response.value;
+    } on BmGattInterrupted {
+      await scope._interrupted.future;
     } finally {
       await scope.close();
       mtx.give();
@@ -196,46 +210,113 @@ class BluetoothCharacteristic {
 
     final scope = _OperationScope(device, "writeCharacteristic", timeout);
     try {
-      final writeType = withoutResponse ? BmWriteType.withoutResponse : BmWriteType.withResponse;
-
-      var request = BmWriteCharacteristicRequest(
-        remoteId: remoteId,
-        primaryServiceUuid: primaryServiceUuid,
-        serviceUuid: serviceUuid,
-        characteristicUuid: characteristicUuid,
-        instanceId: instanceId,
-        writeType: writeType,
-        allowLongWrite: allowLongWrite,
-        value: value,
-      );
-
-      // Start listening now, before invokeMethod, to ensure we don't miss the response
-      Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnWrittenStream ??=
-          FlutterBluePlusPlatform.instance.onCharacteristicWritten.where((p) =>
-              p.remoteId == remoteId &&
-              p.primaryServiceUuid == primaryServiceUuid &&
-              p.serviceUuid == serviceUuid &&
-              p.characteristicUuid == characteristicUuid &&
-              p.instanceId == instanceId)));
-
-      // invoke
-      await scope.invoke(
-          () => FlutterBluePlus._invokePlatform(() => FlutterBluePlusPlatform.instance.writeCharacteristic(request)));
-
-      // wait for response so that we can:
-      //  1. check for success (writeWithResponse)
-      //  2. wait until the packet has been sent, to prevent iOS & Android dropping packets (writeWithoutResponse)
-      BmCharacteristicData response = await scope.wait(futureResponse);
-
-      // failed?
-      if (!response.success) {
-        throw FlutterBluePlusException(_nativeError, "writeCharacteristic", response.errorCode, response.errorString);
-      }
-
-      return;
+      await _writeLocked(scope, value, withoutResponse, allowLongWrite);
+    } on BmGattInterrupted {
+      await scope._interrupted.future;
     } finally {
       await scope.close();
       mtx.give();
+    }
+  }
+
+  /// Opens a bounded, without-response writer for live packet sources.
+  /// Call [BluetoothWriteSession.close] when finished. No lock is held while idle.
+  BluetoothWriteSession openWriteSession({
+    int maxPendingPackets = 32,
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    RangeError.checkValueInInterval(maxPendingPackets, 1, 256, 'maxPendingPackets');
+    if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
+    if (device.isDisconnected) throw StateError('Device is disconnected');
+    return BluetoothWriteSession._(this, maxPendingPackets, timeout);
+  }
+
+  /// Sends 1–32 already-framed packets without response, in order, holding
+  /// the same operation lock as [write]. Await before submitting more packets.
+  /// A platform may report successful packets together at the end of a burst.
+  /// Completion means local acceptance, not delivery to the peripheral.
+  /// Errors can leave a prefix sent. Never blindly replay a failed burst.
+  Future<void> writePackets(List<List<int>> packets,
+      {Duration timeout = const Duration(seconds: 15)}) async {
+    if (packets.isEmpty || packets.length > 32 || packets.any((p) => p.length > 512)) {
+      throw ArgumentError('Expected 1–32 packets, each at most 512 bytes');
+    }
+    if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
+    if (device.isDisconnected) {
+      throw FlutterBluePlusException(
+          ErrorPlatform.fbp, 'writePackets', FbpErrorCode.deviceIsDisconnected.index, 'device is not connected');
+    }
+    final frames = packets.map(Uint8List.fromList).toList(growable: false);
+    await _writeBurst(frames, timeout);
+  }
+
+  Future<int> _writeBurst(List<Uint8List> frames, Duration timeout, {BluetoothWriteSession? session}) async {
+    final mutex = _MutexFactory.getMutexForKey(FlutterBluePlus._bleOperationMutexKey(remoteId));
+    await mutex.take(timeout: timeout, function: 'writePackets');
+    final scope = _OperationScope(device, 'writePackets', timeout);
+    try {
+      session?._checkActive();
+      final platform = FlutterBluePlusPlatform.instance;
+      if (platform is BmPacketWriter) {
+        final target = BmWriteCharacteristicRequest(
+          remoteId: remoteId, primaryServiceUuid: primaryServiceUuid, serviceUuid: serviceUuid,
+          characteristicUuid: characteristicUuid, instanceId: instanceId,
+          writeType: BmWriteType.withoutResponse, allowLongWrite: false, value: frames.first);
+        BmPacketTransfer? transfer;
+        try {
+          await scope.invoke(() {
+            transfer = (platform as BmPacketWriter).writePackets(target, frames, timeout);
+            session?._attach(transfer, frames.length);
+            return transfer?.done ?? Future<void>.value();
+          });
+          if (transfer != null) return transfer!.completed ?? frames.length;
+        } finally {
+          session?._detach();
+          transfer?.cancel();
+        }
+      }
+      // Direct backends (BlueZ, Web Bluetooth) and older plugins use the
+      // same deadline, without releasing the device between packets.
+      for (final frame in frames) {
+        session?._checkActive();
+        await _writeLocked(scope, frame, true, false);
+      }
+      return frames.length;
+    } finally {
+      await scope.close();
+      mutex.give();
+    }
+  }
+
+  Future<void> _writeLocked(_OperationScope scope, List<int> value,
+      bool withoutResponse, bool allowLongWrite) async {
+    final writeType = withoutResponse ? BmWriteType.withoutResponse : BmWriteType.withResponse;
+
+    var request = BmWriteCharacteristicRequest(
+      remoteId: remoteId,
+      primaryServiceUuid: primaryServiceUuid,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+      instanceId: instanceId,
+      writeType: writeType,
+      allowLongWrite: allowLongWrite,
+      value: value,
+    );
+
+    final platform = FlutterBluePlusPlatform.instance;
+    final inline = platform is BmInlineTransport ? (platform as BmInlineTransport).inlineTransport : null;
+    final BmCharacteristicData response;
+    if (inline != null) {
+      response = await scope.invoke(() => inline.writeInline(request));
+    } else {
+      final pending = scope.first(_cachedOnWrittenStream ??= platform.onCharacteristicWritten.where(_matches));
+      await scope.invoke(() => FlutterBluePlus._invokePlatform(() => platform.writeCharacteristic(request)));
+      response = await scope.wait(pending);
+    }
+
+    // failed?
+    if (!response.success) {
+      throw FlutterBluePlusException(_nativeError, "writeCharacteristic", response.errorCode, response.errorString);
     }
   }
 
@@ -370,6 +451,39 @@ class CharacteristicProperties {
         'notifyEncryptionRequired: $notifyEncryptionRequired, '
         'indicateEncryptionRequired: $indicateEncryptionRequired'
         '}';
+  }
+}
+
+// Keep the most recent entry handy for notification streams. Snapshot each
+// new key once because an application can mutate the bytes of a Guid.
+typedef _LastValueKey = (Guid?, Guid, Guid, int);
+
+class _LastValue {
+  final _LastValueKey key;
+  List<int> value;
+  _LastValue(this.key, this.value);
+}
+
+class _LastValues {
+  final _entries = <_LastValueKey, _LastValue>{};
+  _LastValue? _recent;
+
+  _LastValue? _lookup(_LastValueKey key) => _recent?.key == key ? _recent : _entries[key];
+
+  List<int>? get(BluetoothCharacteristic c) =>
+      _lookup((c.primaryServiceUuid, c.serviceUuid, c.characteristicUuid, c.instanceId))?.value;
+
+  void put(BmCharacteristicData event) {
+    final key = (event.primaryServiceUuid, event.serviceUuid, event.characteristicUuid, event.instanceId);
+    final entry = _lookup(key);
+    if (entry != null) {
+      entry.value = event.value;
+      _recent = entry;
+      return;
+    }
+    Guid copy(Guid guid) => Guid.fromBytes(Uint8List.fromList(guid.bytes));
+    final saved = (key.$1 == null ? null : copy(key.$1!), copy(key.$2), copy(key.$3), key.$4);
+    _entries[saved] = _recent = _LastValue(saved, event.value);
   }
 }
 

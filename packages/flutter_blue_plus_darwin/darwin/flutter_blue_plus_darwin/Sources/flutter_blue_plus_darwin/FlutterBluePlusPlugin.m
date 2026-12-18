@@ -33,7 +33,24 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     LVERBOSE = 5,
 };
 
+@interface FBPWriteBurst : NSObject
+@property(nonatomic) CBPeripheral *peripheral;
+@property(nonatomic) CBCharacteristic *characteristic;
+@property(nonatomic) NSArray<FlutterStandardTypedData *> *packets;
+@property(nonatomic) NSNumber *token;
+@property(nonatomic) NSUInteger sent;
+@property(nonatomic) NSTimeInterval deadline;
+@property(nonatomic, copy) FlutterReply reply;
+@end
+@implementation FBPWriteBurst
+@end
+
 @interface FlutterBluePlusPlugin ()
+@property(nonatomic) FlutterBasicMessageChannel *dataChannel;
+@property(nonatomic) BOOL dataEnabled;
+@property(nonatomic) BOOL streaming;
+@property(nonatomic) NSMutableDictionary<NSNumber *, NSArray *> *compactTargets;
+@property(nonatomic) NSMutableDictionary<NSString *, FBPWriteBurst *> *bursts;
 @property(nonatomic, retain) NSObject<FlutterPluginRegistrar> *registrar;
 @property(nonatomic, retain) FlutterMethodChannel *methodChannel;
 @property(nonatomic, retain) CBCentralManager *centralManager;
@@ -67,6 +84,13 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
                                                                 binaryMessenger:[registrar messenger]];
     FlutterBluePlusPlugin *instance = [[FlutterBluePlusPlugin alloc] init];
     instance.methodChannel = methodChannel;
+    instance.bursts = [NSMutableDictionary new];
+    instance.dataChannel = [FlutterBasicMessageChannel messageChannelWithName:NAMESPACE @"/data.v1"
+        binaryMessenger:[registrar messenger] codec:[FlutterStandardMessageCodec sharedInstance]];
+    __weak FlutterBluePlusPlugin *weakInstance = instance;
+    [instance.dataChannel setMessageHandler:^(id message, FlutterReply reply) {
+        [weakInstance handleData:message reply:reply];
+    }];
     instance.knownPeripherals = [NSMutableDictionary new];
     instance.connectedPeripherals = [NSMutableDictionary new];
     instance.currentlyConnectingPeripherals = [NSMutableDictionary new];
@@ -105,6 +129,192 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 // ██       ███████  ██       ██                           
 // ██       ██   ██  ██       ██                           
 //  ██████  ██   ██  ███████  ███████                     
+
+- (void)emit:(NSString *)method arguments:(NSDictionary *)args
+{
+    if (!self.dataEnabled) {
+        [self.methodChannel invokeMethod:method arguments:args];
+        return;
+    }
+    BOOL received = [method isEqualToString:@"OnCharacteristicReceived"];
+    if (received || [method isEqualToString:@"OnCharacteristicWritten"]) {
+        id bytes = args[@"value"];
+        if (![bytes isKindOfClass:[FlutterStandardTypedData class]]) {
+            bytes = [FlutterStandardTypedData typedDataWithBytes:
+                [bytes isKindOfClass:[NSData class]] ? bytes : [NSData data]];
+        }
+        [self.dataChannel sendMessage:@[received ? @1 : @2, args[@"remote_id"],
+            args[@"primary_service_uuid"] ?: [NSNull null], args[@"service_uuid"],
+            args[@"characteristic_uuid"], args[@"instance_id"], bytes,
+            args[@"success"], args[@"error_code"], args[@"error_string"]]];
+    } else {
+        id tag = [method isEqualToString:@"OnScanResponse"] ? (id)@3 : method;
+        [self.dataChannel sendMessage:@[tag, args]];
+    }
+}
+
+// Rehydrate the address only. Characteristic lookup and CoreBluetooth
+// backpressure still use the current peripheral and its service revision.
+- (NSArray *)expandPacket:(id)message
+{
+    if ([message isKindOfClass:FlutterStandardTypedData.class]) {
+        NSData *data = [message data];
+        const uint8_t *p = data.bytes;
+        if (data.length < 2) return nil;
+        NSArray *t = self.compactTargets[@(p[1])];
+        if (!t) return nil;
+        if (p[0] == 1 && data.length == 2) return @[@1, t[0], t[1], t[2], t[3], t[4]];
+        if (p[0] != 2 || data.length < 3 || data.length > 515 || p[2] > 2) return nil;
+        NSData *value = [data subdataWithRange:NSMakeRange(3, data.length - 3)];
+        return @[@2, t[0], t[1], t[2], t[3], t[4], @(p[2] & 1), @(p[2] >> 1),
+                 [FlutterStandardTypedData typedDataWithBytes:value]];
+    }
+    if (![message isKindOfClass:NSArray.class]) return nil;
+    NSArray *f = message;
+    if (f.count == 3 && [f[0] isEqual:@9]) {
+        NSArray *full = f[2];
+        if (![f[1] isKindOfClass:NSNumber.class] || [f[1] unsignedIntegerValue] > 255 ||
+            ![full isKindOfClass:NSArray.class] || !full.count ||
+            ![@[@1,@2,@3] containsObject:full[0]] ||
+            full.count != ([full[0] isEqual:@1] ? 6 : 9)) return nil;
+        self.compactTargets[f[1]] = [full subarrayWithRange:NSMakeRange(1, 5)];
+        return full;
+    }
+    if (f.count == 5 && [f[0] isEqual:@3]) {
+        NSArray *t = self.compactTargets[f[1]];
+        if (!t) return nil;
+        return @[@3, t[0], t[1], t[2], t[3], t[4], f[2], f[3], f[4]];
+    }
+    return f;
+}
+
+- (void)handleData:(id)message reply:(FlutterReply)reply
+{
+    if ([message isEqual:@0]) {
+        self.dataEnabled = YES;
+        reply(self.compactTargets ? @15 : self.streaming ? @7 : @3);
+        return;
+    }
+    NSArray *frame = self.compactTargets ? [self expandPacket:message] : message;
+    if (![frame isKindOfClass:[NSArray class]] || frame.count < 3) { reply(nil); return; }
+    int op = [frame[0] intValue];
+    NSString *remote = frame[1];
+    if (op == 6 && frame.count == 5 && self.streaming) {
+        FBPWriteBurst *burst = self.bursts[remote];
+        NSArray *extra = frame[4];
+        if (![burst.token isEqual:frame[2]] || burst.packets.count != [frame[3] unsignedIntegerValue] ||
+            !extra.count || extra.count > 32 - burst.packets.count) {
+            reply(@NO);
+            return;
+        }
+        NSUInteger max = [self getMaxPayload:burst.peripheral forType:CBCharacteristicWriteWithoutResponse
+                             allowLongWrite:NO];
+        for (FlutterStandardTypedData *packet in extra) {
+            if (packet.data.length > max) { reply(@NO); return; }
+        }
+        // A live burst is paused on CoreBluetooth backpressure. The next
+        // readiness callback drains both the original and the appended packets.
+        // Allocate writable storage only if an append actually arrives.
+        if (![burst.packets isKindOfClass:NSMutableArray.class]) {
+            burst.packets = [burst.packets mutableCopy];
+        }
+        [(NSMutableArray *)burst.packets addObjectsFromArray:extra];
+        reply(@YES);
+        return;
+    }
+    if (op == 4) {
+        FBPWriteBurst *burst = self.bursts[remote];
+        if ([burst.token isEqual:frame[2]]) [self finishBurst:burst error:@"Cancelled"];
+        reply(@YES);
+        return;
+    }
+    if ((op != 1 && op != 2 && op != 3) || frame.count != (op == 1 ? 6 : 9)) {
+        reply(nil);
+        return;
+    }
+    if (op == 3) {
+        [self startBurst:frame reply:reply];
+        return;
+    }
+    NSMutableDictionary *args = [@{@"remote_id": remote, @"service_uuid": frame[3],
+        @"characteristic_uuid": frame[4], @"instance_id": frame[5]} mutableCopy];
+    if (frame[2] != [NSNull null]) args[@"primary_service_uuid"] = frame[2];
+    if (op == 2) {
+        args[@"write_type"] = frame[6];
+        args[@"allow_long_write"] = frame[7];
+        args[@"value"] = frame[8];
+    }
+    NSString *method = op == 1 ? @"readCharacteristic" : @"writeCharacteristic";
+    [self handleMethodCall:[FlutterMethodCall methodCallWithMethodName:method arguments:args] result:^(id result) {
+        if ([result isKindOfClass:[FlutterError class]]) {
+            FlutterError *error = result;
+            reply(@[@(-1), error.code, error.message ?: @"", error.details ?: [NSNull null]]);
+        } else {
+            reply(result);
+        }
+    }];
+}
+
+- (void)startBurst:(NSArray *)frame reply:(FlutterReply)reply
+{
+    NSString *remote = frame[1];
+    CBPeripheral *peripheral = [self getConnectedPeripheral:remote];
+    NSArray *packets = frame[6];
+    if (!peripheral || self.bursts[remote] || !packets.count || packets.count > 32) {
+        reply(@[@3, @0, @(-1), @"Invalid burst, busy or disconnected"]);
+        return;
+    }
+    NSError *error = nil;
+    CBCharacteristic *target = [self locateCharacteristic:frame[4] peripheral:peripheral
+        primaryServiceUuid:frame[2] == [NSNull null] ? nil : frame[2]
+        serviceUuid:frame[3] instanceId:frame[5] error:&error];
+    if (!(target.properties & CBCharacteristicPropertyWriteWithoutResponse)) {
+        reply(@[@3, @0, @(-1), error.localizedDescription ?: @"WRITE_NO_RESPONSE unsupported"]);
+        return;
+    }
+    NSUInteger max = [self getMaxPayload:peripheral forType:CBCharacteristicWriteWithoutResponse allowLongWrite:NO];
+    for (FlutterStandardTypedData *packet in packets) {
+        if (packet.data.length > max) {
+            reply(@[@3, @0, @(-1), @"Packet exceeds maximum payload"]);
+            return;
+        }
+    }
+    FBPWriteBurst *burst = [FBPWriteBurst new];
+    burst.peripheral = peripheral;
+    burst.characteristic = target;
+    burst.packets = packets;
+    burst.token = frame[7];
+    burst.deadline = NSProcessInfo.processInfo.systemUptime + [frame[8] doubleValue] / 1000;
+    burst.reply = reply;
+    self.bursts[remote] = burst;
+    [self drainBurst:burst];
+}
+
+- (void)drainBurst:(FBPWriteBurst *)burst
+{
+    // CoreBluetooth signals readiness after backpressure. Do not wait for a
+    // callback for every packet when the controller still has capacity.
+    CBPeripheral *peripheral = burst.peripheral;
+    while (burst.sent < burst.packets.count) {
+        if (peripheral.state != CBPeripheralStateConnected ||
+            NSProcessInfo.processInfo.systemUptime >= burst.deadline) {
+            [self finishBurst:burst error:@"Disconnected or timed out"];
+            return;
+        }
+        if (!peripheral.canSendWriteWithoutResponse) return;
+        [peripheral writeValue:burst.packets[burst.sent].data forCharacteristic:burst.characteristic
+                          type:CBCharacteristicWriteWithoutResponse];
+        burst.sent++;
+    }
+    [self finishBurst:burst error:nil];
+}
+
+- (void)finishBurst:(FBPWriteBurst *)burst error:(NSString *)error
+{
+    if (!burst) return;
+    [self.bursts removeObjectForKey:burst.peripheral.identifier.UUIDString];
+    burst.reply(@[@3, @(burst.sent), error ? @(-1) : @0, error ?: @""]);
+}
 
 - (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result
 {
@@ -171,6 +381,9 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 
         if ([@"flutterRestart" isEqualToString:call.method])
         {
+            self.dataEnabled = NO;
+            self.compactTargets = [call.arguments isEqual:@3] ? [NSMutableDictionary new] : nil;
+            self.streaming = self.compactTargets != nil || [call.arguments isEqual:@2];
             // no adapter?
             if (self.centralManager == nil) {
                 result(@(0)); // no work to do
@@ -426,6 +639,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
                 return;
             }
 
+            [self finishBurst:self.bursts[remoteId] error:@"Disconnecting"];
             // disconnect
             [self.centralManager cancelPeripheralConnection:peripheral];
             
@@ -1071,7 +1285,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             };
 
             // Send connection state
-            [self.methodChannel invokeMethod:@"OnConnectionStateChanged" arguments:result];
+            [self emit:@"OnConnectionStateChanged" arguments:result];
         } 
         
         if ([func isEqualToString:@"flutterRestart"] && [self isAdapterOn]) {
@@ -1097,6 +1311,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     [self.characteristicsToDiscover removeAllObjects];
     [self.instanceIds removeAllObjects];
     [self.discoveryErrors removeAllObjects];
+    for (FBPWriteBurst *burst in self.bursts.allValues) [self finishBurst:burst error:@"Session ended"];
     [self.didWriteWithoutResponse removeAllObjects];
     [self.peripheralMtu removeAllObjects];
     [self.peripheralMtuStableTicks removeAllObjects];
@@ -1199,7 +1414,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
         @"error_code":      error ? @(error.code) : @(0),
     };
 
-    [self.methodChannel invokeMethod:@"OnDiscoveredServices" arguments:response];
+    [self emit:@"OnDiscoveredServices" arguments:response];
 }
 
 ////////////////////////////////////
@@ -1292,7 +1507,7 @@ static const int kMtuSettledTicks = 20;
             };
 
             // send mtu value
-            [self.methodChannel invokeMethod:@"OnMtuChanged" arguments:mtuChanged];
+            [self emit:@"OnMtuChanged" arguments:mtuChanged];
 
             anyUnsettled = true;
         } else {
@@ -1390,7 +1605,7 @@ static const int kMtuSettledTicks = 20;
         @"adapter_state" : @(adapterState),
     };
 
-    [self.methodChannel invokeMethod:@"OnAdapterStateChanged" arguments:response];
+    [self emit:@"OnAdapterStateChanged" arguments:response];
 
     // disconnect all devices
     if (self.centralManager.state != CBManagerStatePoweredOn) {
@@ -1485,7 +1700,7 @@ static const int kMtuSettledTicks = 20;
         @"advertisements": @[[self bmScanAdvertisement:remoteId advertisementData:advertisementData RSSI:RSSI]],
     };
 
-    [self.methodChannel invokeMethod:@"OnScanResponse" arguments:response];
+    [self emit:@"OnScanResponse" arguments:response];
 }
 
 - (void)centralManager:(CBCentralManager *)central
@@ -1517,7 +1732,7 @@ static const int kMtuSettledTicks = 20;
     };
 
     // Send connection state
-    [self.methodChannel invokeMethod:@"OnConnectionStateChanged" arguments:result];
+    [self emit:@"OnConnectionStateChanged" arguments:result];
 }
 
 - (void)centralManager:(CBCentralManager *)central
@@ -1550,6 +1765,7 @@ static const int kMtuSettledTicks = 20;
 
     // clear any per-device state that would otherwise leak across reconnects
     [self clearPendingDiscoveryForRemoteId:remoteId];
+    [self finishBurst:self.bursts[remoteId] error:@"Disconnected"];
     [self.didWriteWithoutResponse removeObjectForKey:remoteId];
     [self clearCachedWritesForRemoteId:remoteId];
 
@@ -1568,7 +1784,7 @@ static const int kMtuSettledTicks = 20;
     };
 
     // Send connection state
-    [self.methodChannel invokeMethod:@"OnConnectionStateChanged" arguments:result];
+    [self emit:@"OnConnectionStateChanged" arguments:result];
 }
 
 - (void)centralManager:(CBCentralManager *)central
@@ -1589,6 +1805,7 @@ static const int kMtuSettledTicks = 20;
 
     // clear any state tied to the failed connection attempt
     [self clearPendingDiscoveryForRemoteId:remoteId];
+    [self finishBurst:self.bursts[remoteId] error:@"Disconnected"];
     [self.didWriteWithoutResponse removeObjectForKey:remoteId];
     [self clearCachedWritesForRemoteId:remoteId];
 
@@ -1601,7 +1818,7 @@ static const int kMtuSettledTicks = 20;
     };
 
     // Send connection state
-    [self.methodChannel invokeMethod:@"OnConnectionStateChanged" arguments:result];
+    [self emit:@"OnConnectionStateChanged" arguments:result];
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1773,7 +1990,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // remove if null
     if (!primaryService) {[result removeObjectForKey:@"primary_service_uuid"];}
 
-    [self.methodChannel invokeMethod:@"OnCharacteristicReceived" arguments:result];
+    [self emit:@"OnCharacteristicReceived" arguments:result];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral
@@ -1823,7 +2040,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // remove if null
     if (!primaryService) {[result removeObjectForKey:@"primary_service_uuid"];}
 
-    [self.methodChannel invokeMethod:@"OnCharacteristicWritten" arguments:result];
+    [self emit:@"OnCharacteristicWritten" arguments:result];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral
@@ -1874,7 +2091,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // remove if null
     if (!primaryService) {[result removeObjectForKey:@"primary_service_uuid"];}
 
-    [self.methodChannel invokeMethod:@"OnDescriptorWritten" arguments:result];
+    [self emit:@"OnDescriptorWritten" arguments:result];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral
@@ -1916,7 +2133,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // remove if null
     if (!primaryService) {[result removeObjectForKey:@"primary_service_uuid"];}
 
-    [self.methodChannel invokeMethod:@"OnDescriptorRead" arguments:result];
+    [self emit:@"OnDescriptorRead" arguments:result];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral
@@ -1969,7 +2186,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // remove if null
     if (!primaryService) {[result removeObjectForKey:@"primary_service_uuid"];}
 
-    [self.methodChannel invokeMethod:@"OnDescriptorWritten" arguments:result];
+    [self emit:@"OnDescriptorWritten" arguments:result];
 }
 
 - (void)peripheralDidUpdateName:(CBPeripheral *)peripheral
@@ -1982,18 +2199,19 @@ didDiscoverCharacteristicsForService:(CBService *)service
         @"name":      [peripheral name] ? [peripheral name] : [NSNull null],
     };
 
-    [self.methodChannel invokeMethod:@"OnNameChanged" arguments:result];
+    [self emit:@"OnNameChanged" arguments:result];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral 
     didModifyServices:(NSArray<CBService *> *)invalidatedServices
 {
     Log(LDEBUG, @"didModifyServices");
+    [self finishBurst:self.bursts[peripheral.identifier.UUIDString] error:@"Services changed"];
     [self.instanceIds removeObjectForKey:peripheral.identifier];
 
     NSDictionary* result = [self bmBluetoothDevice:peripheral];
 
-    [self.methodChannel invokeMethod:@"OnServicesReset" arguments:result];
+    [self emit:@"OnServicesReset" arguments:result];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral
@@ -2015,12 +2233,17 @@ didDiscoverCharacteristicsForService:(CBService *)service
         @"error_code":      error ? @(error.code) : @(0),
     };
 
-    [self.methodChannel invokeMethod:@"OnReadRssi" arguments:result];
+    [self emit:@"OnReadRssi" arguments:result];
 }
 
 - (void)peripheralIsReadyToSendWriteWithoutResponse:(CBPeripheral *)peripheral
 {
     Log(LVERBOSE, @"peripheralIsReadyToSendWriteWithoutResponse");
+    FBPWriteBurst *burst = self.bursts[peripheral.identifier.UUIDString];
+    if (burst && burst.peripheral == peripheral) {
+        [self drainBurst:burst];
+        return;
+    }
 
     // peripheralIsReadyToSendWriteWithoutResponse is used to signal
     // when a 'writeWithoutResponse' request has completed. 
@@ -2028,8 +2251,8 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // queue writes too fast, which iOS would then drop the packets.
     
     NSDictionary *request = [self.didWriteWithoutResponse objectForKey:[[peripheral identifier] UUIDString]];
+    [self.didWriteWithoutResponse removeObjectForKey:peripheral.identifier.UUIDString];
     if (request == nil) {
-        Log(LERROR, @"didWriteWithoutResponse is null");
         return;
     }
     
@@ -2070,7 +2293,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     // remove if null
     if (!primaryServiceUuid) {[result removeObjectForKey:@"primary_service_uuid"];}
 
-    [self.methodChannel invokeMethod:@"OnCharacteristicWritten" arguments:result];
+    [self emit:@"OnCharacteristicWritten" arguments:result];
 }
 
 //////////////////////////////////////////////////////////////////////

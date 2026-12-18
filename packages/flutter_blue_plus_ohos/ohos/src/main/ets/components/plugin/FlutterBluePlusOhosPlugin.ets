@@ -18,13 +18,13 @@ import {
   FlutterPluginBinding,
   MethodCall,
   MethodCallHandler,
-  MethodChannel,
   MethodResult,
   AbilityPluginBinding,
 } from '@ohos/flutter_ohos';
 import { ble, connection } from '@kit.ConnectivityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import access from '@ohos.bluetooth.access';
+import BleDataChannel from './BleDataChannel';
 import BleUtils from './BleUtils';
 import BlePermissionManager from './BlePermissionManager';
 import BleScanManager from './BleScanManager';
@@ -45,7 +45,7 @@ import BleMethodDispatcher from './BleMethodDispatcher';
  */
 export default class FlutterBluePlusOhosPlugin implements FlutterPlugin, MethodCallHandler {
   /** MethodChannel，供 Manager 回调 invokeMethod。public 供 Manager 访问。 */
-  public channel: MethodChannel | null = null;
+  public channel: BleDataChannel | null = null;
   /** 权限管理器：封装 ACCESS_BLUETOOTH 权限检测/申请。 */
   public permissionManager: BlePermissionManager = new BlePermissionManager();
   /** GATT 共享缓存层：持有 mtuMap/writeChrMap/writeDescMap/deviceServicesMap。 */
@@ -86,8 +86,7 @@ export default class FlutterBluePlusOhosPlugin implements FlutterPlugin, MethodC
    */
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     this.isDetached = false;
-    this.channel = new MethodChannel(binding.getBinaryMessenger(), 'flutter_blue_plus/methods');
-    this.channel.setMethodCallHandler(this);
+    this.channel = new BleDataChannel(binding, this);
     // 连接管理器持有 connectedDevices 等连接状态，此处构造。
     this.connectionManager = new BleConnectionManager(this);
     // 配对管理器持有 bondingDevices，createBond 经 connectedDevices 反查。
@@ -115,7 +114,7 @@ export default class FlutterBluePlusOhosPlugin implements FlutterPlugin, MethodC
   onDetachedFromEngine(binding: FlutterPluginBinding): void {
     this.isDetached = true;
     if (this.channel != null) {
-      this.channel.setMethodCallHandler(null);
+      this.channel.detach();
     }
     // 优先释放所有设备与扫描资源
     this.connectionManager.cleanup();
@@ -187,6 +186,7 @@ export default class FlutterBluePlusOhosPlugin implements FlutterPlugin, MethodC
    * @param result - 结果回调, 用于向 Flutter 端返回成功/错误
    */
   async onMethodCall(call: MethodCall, result: MethodResult): Promise<void> {
+    if (call.method === 'flutterRestart') this.channel?.reset(call.args as number);
     await this.dispatcher.onMethodCall(call, result);
   }
 }
