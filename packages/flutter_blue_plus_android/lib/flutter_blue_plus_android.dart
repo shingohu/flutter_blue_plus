@@ -6,9 +6,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus_platform_interface/ble_transport.dart';
 import 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_interface.dart';
 
-final class FlutterBluePlusAndroid extends FlutterBluePlusPlatform implements BmPacketWriter {
+final class FlutterBluePlusAndroid extends FlutterBluePlusPlatform implements BmPacketWriter, BmInlineTransport {
   late final _transport = BleTransport(_onCharacteristicReceivedController.add,
       _onCharacteristicWrittenController.add, _methodCallHandler);
+
+  @override
+  BleTransport? get inlineTransport =>
+      _logLevel != LogLevel.verbose && _transport.repliesInline ? _transport : null;
 
   @override
   BmPacketTransfer? writePackets(BmWriteCharacteristicRequest target,
@@ -485,7 +489,7 @@ final class FlutterBluePlusAndroid extends FlutterBluePlusPlatform implements Bm
 
   Future<void> _flutterRestart() async {
     // wait for all devices to disconnect
-    if ((await methodChannel.invokeMethod('flutterRestart', 3)) != 0) {
+    if ((await methodChannel.invokeMethod('flutterRestart', 4)) != 0) {
       await Future.delayed(Duration(milliseconds: 50));
       while ((await methodChannel.invokeMethod('connectedCount')) != 0) {
         await Future.delayed(Duration(milliseconds: 50));

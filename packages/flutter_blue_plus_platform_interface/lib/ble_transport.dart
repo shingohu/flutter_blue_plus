@@ -23,6 +23,12 @@ final class BmPacketTransfer {
   BmPacketTransfer(this.done, this.cancel, {this.append});
 }
 
+/// Only negotiated backends that complete single requests in their reply.
+/// Events still reach listeners, but a second subscription is unnecessary.
+abstract interface class BmInlineTransport {
+  BleTransport? get inlineTransport;
+}
+
 typedef _Target = (DeviceIdentifier, Guid?, Guid, Guid, int);
 
 // Compact requests already contain the StandardMessageCodec Uint8List prefix.
@@ -62,6 +68,8 @@ final class BleTransport {
   final void Function(BmCharacteristicData) received;
   final void Function(BmCharacteristicData) written;
   final Future<void> Function(MethodCall) control;
+  final String writeSuccess;
+  bool _shortReplies = false;
   bool _compact = false;
   // The FIFO and the native tables are bounded. Only identity metadata is
   // retained. A slot never owns a GATT object or extends a connection.
@@ -77,14 +85,16 @@ final class BleTransport {
   int _nextId = 0;
   final _pending = <String, Object>{};
 
-  BleTransport(this.received, this.written, this.control);
+  BleTransport(this.received, this.written, this.control,
+      {this.writeSuccess = 'GATT_SUCCESS'});
 
   Future<void> start() async {
     channel.setMessageHandler(_event);
     // Old plugins have no handler and return null. Probe once per restart.
     final capabilities = await channel.send(0);
     _forget(null);
-    _compact = capabilities == 15;
+    _shortReplies = capabilities == 31;
+    _compact = _shortReplies || capabilities == 15;
     _append = _compact || capabilities == 7;
     _queue = _append || capabilities == 3;
     _enabled = _queue || capabilities == 1;
@@ -191,27 +201,35 @@ final class BleTransport {
     return null;
   }
 
-  Future<bool>? read(BmReadCharacteristicRequest r) {
-    if (!_enabled) return null;
-    return _send((
-      r.remoteId,
-      r.primaryServiceUuid,
-      r.serviceUuid,
-      r.characteristicUuid,
-      r.instanceId
-    ), r);
-  }
+  bool get repliesInline => _shortReplies;
 
-  Future<bool>? write(BmWriteCharacteristicRequest r) {
-    if (!_enabled) return null;
-    return _send((
-      r.remoteId,
-      r.primaryServiceUuid,
-      r.serviceUuid,
-      r.characteristicUuid,
-      r.instanceId
-    ), r);
-  }
+  _Target _readTarget(BmReadCharacteristicRequest r) => (
+        r.remoteId,
+        r.primaryServiceUuid,
+        r.serviceUuid,
+        r.characteristicUuid,
+        r.instanceId
+      );
+
+  _Target _writeTarget(BmWriteCharacteristicRequest r) => (
+        r.remoteId,
+        r.primaryServiceUuid,
+        r.serviceUuid,
+        r.characteristicUuid,
+        r.instanceId
+      );
+
+  Future<bool>? read(BmReadCharacteristicRequest r) =>
+      _enabled ? _send(_readTarget(r), null) : null;
+
+  Future<bool>? write(BmWriteCharacteristicRequest r) =>
+      _enabled ? _send(_writeTarget(r), r) : null;
+
+  Future<BmCharacteristicData> readInline(BmReadCharacteristicRequest r) =>
+      _inline(_readTarget(r), null);
+
+  Future<BmCharacteristicData> writeInline(BmWriteCharacteristicRequest r) =>
+      _inline(_writeTarget(r), r);
 
   Object _frame(
       _Target t, BmWriteCharacteristicRequest? write, List<Object>? burst) {
@@ -253,7 +271,7 @@ final class BleTransport {
       frame.addAll([
         write.writeType.index,
         write.allowLongWrite ? 1 : 0,
-        value is Uint8List ? value : Uint8List.fromList(value)
+        !_shortReplies && value is Uint8List ? value : Uint8List.fromList(value)
       ]);
     }
     // Registration and the first operation share a single channel message.
@@ -280,15 +298,30 @@ final class BleTransport {
     }
     _pending[remote] = token;
     try {
-      final reply = await channel.send(_frame(t, write, burst));
+      final frame = _frame(t, write, burst);
+      final reply = await channel.send(frame);
       if (!identical(_pending[remote], token)) {
         throw PlatformException(
             code: 'transport', message: 'GATT session changed');
       }
+      if (_shortReplies && burst == null) {
+        if (write == null && reply is Uint8List) return reply;
+        if (write != null && reply is int && reply == 0) {
+          // The OS acknowledged the exact bytes in this request. Return the
+          // snapshot, even if the caller changed its input during the write.
+          if (frame is ByteData) {
+            return Uint8List.sublistView(
+                frame, frame.getUint8(1) == 254 ? 7 : 5);
+          }
+          final list = frame as List;
+          return (list.first == 9 ? list[2] : list)[8] as Uint8List;
+        }
+      }
       final valid = burst == null
-          ? reply is bool || reply is List && reply.length == 4 && reply[0] == 0
+          ? (!_shortReplies && reply is bool) ||
+              reply is List && reply.length == 4 && reply[0] == 0
           : reply is List && reply.length == 4 && reply[0] == 3;
-      if (!valid) _dropSlot(t);
+      if (!valid) throw _error(reply);
       return reply;
     } catch (_) {
       if (identical(_pending[remote], token)) _dropSlot(t);
@@ -304,47 +337,53 @@ final class BleTransport {
     if (i != null) _owners[i] = null;
   }
 
-  Future<bool> _send(_Target t, Object request) async {
-    final reply = await _request(t, Object(),
-        write: request is BmWriteCharacteristicRequest ? request : null);
-    if (reply == true || reply == false) return reply as bool; // separate event
-    if (reply is! List || reply.length != 4 || reply[0] != 0) {
-      throw _error(reply);
-    }
-    // Inline completion. Android can answer on the GATT callback thread
-    // without posting another event through the platform thread.
-    final value = reply[1] as Uint8List;
-    final status = reply[2] as int;
-    final text = reply[3] as String;
-    if (request is BmReadCharacteristicRequest) {
-      received(BmCharacteristicData(
-          remoteId: request.remoteId,
-          primaryServiceUuid: request.primaryServiceUuid,
-          serviceUuid: request.serviceUuid,
-          characteristicUuid: request.characteristicUuid,
-          instanceId: request.instanceId,
-          value: value,
-          success: status == 0,
-          errorCode: status,
-          errorString: text));
-    } else {
-      _ack(request as BmWriteCharacteristicRequest, value, status, text);
-    }
+  Future<bool> _send(_Target t, BmWriteCharacteristicRequest? write) async {
+    final reply = await _request(t, Object(), write: write);
+    if (reply is bool) return reply; // separate event on older backends
+    _publish(t, write, reply);
     return true;
   }
 
-  void _ack(BmWriteCharacteristicRequest r, Uint8List value, int status,
-      String text) {
-    written(BmCharacteristicData(
-        remoteId: r.remoteId,
-        primaryServiceUuid: r.primaryServiceUuid,
-        serviceUuid: r.serviceUuid,
-        characteristicUuid: r.characteristicUuid,
-        instanceId: r.instanceId,
+  Future<BmCharacteristicData> _inline(
+      _Target t, BmWriteCharacteristicRequest? write) async {
+    if (!repliesInline) throw StateError('Inline BLE reply unavailable');
+    final reply = await _request(t, Object(), write: write);
+    return _publish(t, write, reply);
+  }
+
+  BmCharacteristicData _publish(
+      _Target t, BmWriteCharacteristicRequest? write, Object? reply) {
+    final Uint8List value;
+    final int status;
+    final String text;
+    if (reply is Uint8List && _shortReplies) {
+      value = reply;
+      status = 0;
+      text = write == null ? 'GATT_SUCCESS' : writeSuccess;
+    } else if (reply is List && reply.length == 4 && reply[0] == 0) {
+      value = reply[1] as Uint8List;
+      status = reply[2] as int;
+      text = reply[3] as String;
+    } else {
+      throw _error(reply);
+    }
+    return _emit(t, write == null, value, status, text);
+  }
+
+  BmCharacteristicData _emit(
+      _Target t, bool read, Uint8List value, int status, String text) {
+    final event = BmCharacteristicData(
+        remoteId: t.$1,
+        primaryServiceUuid: t.$2,
+        serviceUuid: t.$3,
+        characteristicUuid: t.$4,
+        instanceId: t.$5,
         value: value,
         success: status == 0,
         errorCode: status,
-        errorString: text));
+        errorString: text);
+    (read ? received : written)(event);
+    return event;
   }
 
   BmPacketTransfer? writePackets(BmWriteCharacteristicRequest r,
@@ -390,13 +429,7 @@ final class BleTransport {
             (count) => transfer.completed = count), () {
       if (identical(_pending[remote], token)) {
         _pending.remove(remote);
-        _dropSlot((
-          r.remoteId,
-          r.primaryServiceUuid,
-          r.serviceUuid,
-          r.characteristicUuid,
-          r.instanceId
-        ));
+        _dropSlot(_writeTarget(r));
         channel.send([4, remote, id]).ignore();
       }
     }, append: canAppend ? append : null);
@@ -411,15 +444,8 @@ final class BleTransport {
       Object token,
       void Function(int) acknowledge) async {
     final initialCount = packets.length;
-    final reply = await _request(
-        (
-          r.remoteId,
-          r.primaryServiceUuid,
-          r.serviceUuid,
-          r.characteristicUuid,
-          r.instanceId
-        ),
-        token,
+    final target = _writeTarget(r);
+    final reply = await _request(target, token,
         burst: [packets, id, timeout.inMilliseconds.clamp(1, 0x7fffffff)]);
     if (reply is! List || reply.length != 4 || reply[0] != 3) {
       throw _error(reply);
@@ -433,7 +459,7 @@ final class BleTransport {
     }
     acknowledge(completed);
     for (var i = 0; i < completed; i++) {
-      _ack(r, packets[i], 0, '');
+      _emit(target, false, packets[i], 0, '');
     }
     if (status != 0) {
       throw PlatformException(

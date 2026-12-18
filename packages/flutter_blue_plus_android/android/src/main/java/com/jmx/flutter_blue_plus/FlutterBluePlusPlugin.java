@@ -99,6 +99,7 @@ public class FlutterBluePlusPlugin implements
     private volatile boolean dataEnabled;
     private volatile boolean streaming;
     private boolean compact;
+    private boolean shortReplies;
     private final CompactFrames frames = new CompactFrames();
     private volatile NotificationBatch pendingNotification;
     // GATT identity, not device address, fences callbacks from earlier connections.
@@ -332,6 +333,7 @@ public class FlutterBluePlusPlugin implements
     private final class Transfer implements Result {
         final BasicMessageChannel.Reply<Object> reply;
         final int op;
+        final boolean shortReply = shortReplies;
         final List<byte[]> packets = new ArrayList<>();
         int id;
         int completed;
@@ -431,7 +433,7 @@ public class FlutterBluePlusPlugin implements
     private void handleData(Object message, BasicMessageChannel.Reply<Object> reply) {
         if (Integer.valueOf(0).equals(message)) {
             dataEnabled = true;
-            reply.reply(compact ? 15 : streaming ? 7 : 3);
+            reply.reply(shortReplies ? 31 : compact ? 15 : streaming ? 7 : 3);
             return;
         }
         try {
@@ -497,8 +499,14 @@ public class FlutterBluePlusPlugin implements
         if (t == null || t.target != c || (t.op == 1) != read) return false;
         if (t.op != 3) {
             transfers.remove(gatt);
-            byte[] data = read ? value : t.packets.get(0);
-            t.success(Arrays.asList(0, data == null ? EMPTY_ADV : data, status, gattErrorString(status)));
+            if (t.shortReply && status == BluetoothGatt.GATT_SUCCESS) {
+                // The messenger correlates this reply. Dart already owns the
+                // exact write snapshot, including for writes without response.
+                t.success(read ? (value == null ? EMPTY_ADV : value) : 0);
+            } else {
+                byte[] data = read ? value : t.packets.get(0);
+                t.success(Arrays.asList(0, data == null ? EMPTY_ADV : data, status, gattErrorString(status)));
+            }
             return true;
         }
         String error = gattErrorString(status);
@@ -556,7 +564,8 @@ public class FlutterBluePlusPlugin implements
                 case "flutterRestart":
                 {
                     dataEnabled = false;
-                    compact = Integer.valueOf(3).equals(call.arguments);
+                    shortReplies = Integer.valueOf(4).equals(call.arguments);
+                    compact = shortReplies || Integer.valueOf(3).equals(call.arguments);
                     streaming = compact || Integer.valueOf(2).equals(call.arguments);
                     frames.clear();
                     pendingNotification = null;

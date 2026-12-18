@@ -32,12 +32,15 @@ class _OperationScope {
         _fail(FlutterBluePlusException(
             ErrorPlatform.fbp, function, FbpErrorCode.deviceIsDisconnected.index, "Device is disconnected"));
       }
-      _subscriptions.add(device!.connectionState.listen((state) {
-        if (state == BluetoothConnectionState.disconnected) {
+      // The initial state was checked above. Listen directly to transitions
+      // without building a replay controller per GATT operation.
+      final remote = device!.remoteId;
+      _subscriptions.add(FlutterBluePlusPlatform.instance.onConnectionStateChanged.listen((event) {
+        if (event.remoteId == remote && event.connectionState == BmConnectionStateEnum.disconnected) {
           _fail(FlutterBluePlusException(
               ErrorPlatform.fbp, function, FbpErrorCode.deviceIsDisconnected.index, "Device is disconnected"));
         }
-      }));
+      }, onError: _fail));
     }
     if (adapter) {
       if (FlutterBluePlus.adapterStateNow == BluetoothAdapterState.off ||

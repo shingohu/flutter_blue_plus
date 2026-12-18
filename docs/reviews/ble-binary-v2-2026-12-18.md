@@ -6,7 +6,8 @@ Application calls and per-operation completion contracts stay the same.
 
 ## Negotiation and scheduling
 
-Dart calls `flutterRestart(3)` on the control MethodChannel, installs its handler
+Dart calls `flutterRestart(4)` on Android, OHOS and Windows and
+`flutterRestart(3)` on Darwin via the control MethodChannel, installs its handler
 and probes `flutter_blue_plus/data.v1` with zero. The channel keeps the
 [original frame definitions](ble-data-v1-2026-12-18.md) and FIFO ordering.
 The restart argument prevents a new native plugin from sending compact
@@ -19,8 +20,10 @@ notifications to an older Dart client.
 | 3 | Single operations and fixed batches |
 | 7 | Adds live appends and grouped Android notifications |
 | 15 | Adds compact requests and compact Android notifications |
+| 31 | Adds correlated single-operation replies, raw read bytes and status-only write success |
 
-The new native implementations answer 15 for restart argument 3, 7 for 2
+Android, OHOS and Windows answer 31 for restart argument 4. All channel
+backends answer 15 for restart argument 3, 7 for 2
 and 3 for older clients. The previous streaming implementations can answer 3
 when given the new argument. Dart then drains sessions in fixed batches.
 Control calls and verbose single operations retain their existing paths.
@@ -63,7 +66,7 @@ continues in the next batch after success. Ordinary writes stay independent.
 The existing cap is 32 packets per batch. The mocked admission test submits
 four consecutive additions in two append messages.
 
-## Measurements on NE2211
+## Initial measurements on NE2211
 
 The Flutter codec test uses a 17-character device address, null primary service,
 two 128-bit UUIDs and instance 0. Sizes include codec headers. Registration adds
@@ -130,3 +133,57 @@ gain here is the reduced encoded size. Latency results vary by run.
   SDK build and Windows BLE hardware remain untested.
 - The Web release example built. Linux ran its regression tests. Only Android
   used a physical BLE peripheral.
+
+
+## Short replies and operation scheduling
+
+The probe result 31 guarantees that a single read or write completes through
+the message reply. Dart uses that result directly under the existing operation
+lock and deadline. It publishes one stream event and avoids a second listener
+and wait on that stream. Older protocols, verbose logging and Darwin retain
+the event-based path. All platforms now observe raw connection transitions
+after checking the initial state, avoiding a replay controller per operation.
+
+On success, a read returns Uint8List and a write returns integer zero after
+the native callback or OS operation completes. Dart takes the written bytes
+from the original encoded request or its first-registration snapshot.
+A caller modifying the input during the operation cannot change that event.
+Failures retain the previous status and error details. A stale reply cannot
+publish after disconnect and a malformed reply never triggers a retry.
+The number of native calls per ordinary operation remains one. Batch and live
+queue scheduling keep their prior ordering and backpressure rules.
+
+For 20 bytes and the Android success string, the codec test measures
+48 bytes for the old success reply, 22 for a read and 5 for a write with
+the new protocol. The size includes the StandardMessageCodec header.
+
+### Paired measurements
+
+On NE2211 a release harness toggled between capabilities 15 and 31 in the
+same build. Both paths shared the connection listener change. It read 0x2A00
+on an LK_U186 device in blocks of 50. Two connections used opposite orders
+(15, 31, 31, 15 and 31, 15, 15, 31). Each path produced 200 reads and
+196 within-block intervals. Times below are microseconds.
+
+| Metric | 15 p50 | 31 p50 | 15 p95 | 31 p95 | 15 p99 | 31 p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GATT callback to next submission | 2902 | 2783 | 3582 | 3531 | 3868 | 4183 |
+| Dart channel reply to next send | 387 | 355 | 558 | 567 | 764 | 708 |
+| Public read end to end | 59944 | 60191 | 65661 | 66184 | 74400 | 91226 |
+
+The median scheduling interval fell 119 µs. The end-to-end median and the
+slowest reads were higher in this sample. These results do not establish
+an improvement in radio latency. No writes were sent to the peripheral.
+
+A separate release build intercepted 20-byte writes on a simulated Android
+device before GATT submission. After warm-up it alternated four 400-write
+blocks per mode. Median times per block were 90, 83, 82 and 87 µs with
+full replies and 73, 80, 79 and 77 µs with short replies. Each write checked
+the cached first byte. Four additional 256-packet runs verified sequence
+order for both fixed batches and live appends. Real write latency remains
+unmeasured.
+
+The follow-up regression suite covers 148 Flutter tests and 39 OHOS tests.
+Windows validation covers Dart transport tests and host syntax checks of
+the message dispatcher. The WinRT async GATT code still requires a Windows
+build and hardware validation.

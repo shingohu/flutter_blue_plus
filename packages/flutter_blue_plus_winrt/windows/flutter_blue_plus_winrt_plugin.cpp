@@ -1446,8 +1446,12 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::ReadCharacteristicAsync(flutt
                     if (args.count(Value("inline_reply"))) {
                         auto bytes = utils::to_vector(readResult.Value());
                         co_await ui_thread_;
-                        result_ptr->Success(Value(flutter::EncodableList{
-                            Value(0), Value(bytes), Value(0), Value("GATT_SUCCESS")}));
+                        if (args.count(Value("short_reply"))) {
+                            result_ptr->Success(Value(std::move(bytes)));
+                        } else {
+                            result_ptr->Success(Value(flutter::EncodableList{
+                                Value(0), Value(std::move(bytes)), Value(0), Value("GATT_SUCCESS")}));
+                        }
                         co_return;
                     }
                     flutter::EncodableMap response;
@@ -1508,8 +1512,12 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::WriteCharacteristicAsync(flut
                 co_await ui_thread_;
                 if (args.count(Value("inline_reply"))) {
                     const int status = static_cast<int>(writeResult.Status());
-                    result_ptr->Success(Value(flutter::EncodableList{Value(0), Value(value),
-                        Value(status), Value(status == 0 ? "GATT_SUCCESS" : "Write failed")}));
+                    if (status == 0 && args.count(Value("short_reply"))) {
+                        result_ptr->Success(Value(0));
+                    } else {
+                        result_ptr->Success(Value(flutter::EncodableList{Value(0), Value(value),
+                            Value(status), Value(status == 0 ? "GATT_SUCCESS" : "Write failed")}));
+                    }
                     co_return;
                 }
                 flutter::EncodableMap response;
@@ -1856,7 +1864,7 @@ void FlutterBluePlusWinrtPlugin::HandleData(const Value& message, const Reply& r
     using List = flutter::EncodableList;
     if (auto hello = std::get_if<int32_t>(&message); hello && *hello == 0) {
         data_enabled_ = true;
-        reply(Value(compact_ ? 15 : streaming_ ? 7 : 3));
+        reply(Value(short_replies_ ? 31 : compact_ ? 15 : streaming_ ? 7 : 3));
         return;
     }
     const auto* frame = std::get_if<List>(&message);
@@ -1918,6 +1926,7 @@ void FlutterBluePlusWinrtPlugin::HandleData(const Value& message, const Reply& r
         {Value("characteristic_uuid"), f[4]}, {Value("instance_id"), f[5]}};
     if (!f[2].IsNull()) args[Value("primary_service_uuid")] = f[2];
     args[Value("inline_reply")] = Value(true);
+    if (short_replies_) args[Value("short_reply")] = Value(true);
     auto result = std::make_unique<flutter::MethodResultFunctions<Value>>(
         [reply](const Value* value) { reply(value ? *value : Value()); },
         [reply](const std::string& code, const std::string& text, const Value* details) {
@@ -2004,7 +2013,8 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
     if (method == "flutterRestart") {
         data_enabled_ = false;
         auto version = std::get_if<int32_t>(method_call.arguments());
-        compact_ = version && *version == 3;
+        short_replies_ = version && *version == 4;
+        compact_ = short_replies_ || (version && *version == 3);
         streaming_ = compact_ || (version && *version == 2);
         targets_.clear();
         int count = 0;

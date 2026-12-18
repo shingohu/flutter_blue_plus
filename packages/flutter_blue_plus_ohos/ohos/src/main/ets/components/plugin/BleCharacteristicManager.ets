@@ -183,7 +183,9 @@ export default class BleCharacteristicManager {
       // readCharacteristic 已判空，赋给非空变量显式收窄类型（避免 as 强转）。
       let readChar: ble.BLECharacteristic = readCharacteristic;
       if (data.get('inline_reply') === 1) {
-        result.success([0, new Uint8Array(readChar.characteristicValue), 0, 'GATT_SUCCESS']);
+        const bytes = new Uint8Array(readChar.characteristicValue);
+        if (data.get('short_reply') === 1) result.success(bytes);
+        else result.success([0, bytes, 0, 'GATT_SUCCESS']);
       } else {
         this.emitReadResult(remoteId, services, readChar, result);
       }
@@ -386,7 +388,8 @@ export default class BleCharacteristicManager {
         return;
       }
       let ctx = new GattWriteContext(gatt, characteristic, gattServices, target, result, session);
-      await this.executeWriteCharacteristic(ctx, value, writeType, data.get('inline_reply') === 1);
+      await this.executeWriteCharacteristic(ctx, value, writeType,
+        data.get('inline_reply') === 1, data.get('short_reply') === 1);
       session.assertCurrent(revision);
     }, session);
   }
@@ -475,7 +478,7 @@ export default class BleCharacteristicManager {
    * 仍失败则属于平台限制（如对 GATT 标准服务 0x1800/0x1801 写入），不应重试。
    */
   private async executeWriteCharacteristic(ctx: GattWriteContext,
-    value: Uint8Array, writeType: number, inline: boolean): Promise<void> {
+    value: Uint8Array, writeType: number, inline: boolean, shortReply: boolean): Promise<void> {
     // 缓存写入值，回传 OnCharacteristicWritten 时按相同键取回实际写入的字节。
     const key = inline ? '' : this.buildWriteChrKey(ctx);
     if (!inline) this.plugin.gattCache.writeChrMap.set(key, value);
@@ -498,7 +501,8 @@ export default class BleCharacteristicManager {
       return;
     }
     if (inline) {
-      ctx.result.success([0, value, 0, '']);
+      if (shortReply) ctx.result.success(0);
+      else ctx.result.success([0, value, 0, '']);
     } else {
       this.emitWriteChrResponse(ctx);
     }

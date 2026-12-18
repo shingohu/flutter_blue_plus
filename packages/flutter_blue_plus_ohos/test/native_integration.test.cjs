@@ -414,9 +414,9 @@ test('compact channel restores the entire target, slices headers and resets its 
   });
   const send = frame => new Promise(reply => channel.onMessage(frame, { reply }));
   assert.equal(await send(0), 3);
-  channel.reset(true);
+  channel.reset(2);
   assert.equal(await send(0), 7);
-  channel.reset(true, true);
+  channel.reset(3);
   assert.equal(await send(0), 15);
   const read = new Uint8Array([1, 255]);
   assert.equal((await send(read))[0], -1);
@@ -438,7 +438,33 @@ test('compact channel restores the entire target, slices headers and resets its 
     assert.equal(args.get('instance_id'), 7);
   }
   assert.equal((await send(new Uint8Array([2, 255, 3])))[0], -1);
-  channel.reset(true, true);
+  channel.reset(3);
   assert.equal((await send(read))[0], -1);
   assert.equal(calls.length, 4);
+});
+
+test('short replies include only read bytes or write status after GATT completion', async () => {
+  const { load, plugin, gatt, events } = fixture();
+  const Channel = load('./BleDataChannel').default;
+  const pending = deferred();
+  const started = deferred();
+  gatt.writeCharacteristicValue = async c => {
+    assert.deepEqual(new Uint8Array(c.characteristicValue), new Uint8Array([9, 8]));
+    started.resolve();
+    await pending.promise;
+  };
+  plugin.onMethodCall = (call, result) => plugin.characteristicManager[call.method](call, result);
+  const channel = new Channel({ getBinaryMessenger: () => ({}) }, plugin);
+  const send = frame => new Promise(reply => channel.onMessage(frame, { reply }));
+  channel.reset(4);
+  assert.equal(await send(0), 31);
+  assert.deepEqual(await send([9, 1, [1, 'device', null, '180f', '2a19', 0]]), new Uint8Array([42]));
+  let complete = false;
+  const write = send(new Uint8Array([2, 1, 0, 9, 8])).then(v => { complete = true; return v; });
+  await started.promise;
+  assert.equal(complete, false);
+  pending.resolve();
+  assert.equal(await write, 0);
+  assert.equal(events.length, 0);
+  assert.equal(plugin.gattCache.writeChrMap.size, 0);
 });

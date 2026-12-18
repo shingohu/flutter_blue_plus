@@ -74,6 +74,7 @@ public class AndroidReviewProbe {
         String getUuid() { return "2a19"; }
         BluetoothGattService getService() { return new BluetoothGattService(); }
     }
+    boolean shortReplies;
     NotificationBatch pendingNotification;
     final Map<BluetoothGatt, Object> lastTargets = new IdentityHashMap<>();
     final Map<String, byte[]> mAdvSeen = new HashMap<>();
@@ -159,6 +160,21 @@ public class AndroidReviewProbe {
         write.begin(oldGatt, target);
         probe.onCharacteristicWrite(oldGatt, target, 5);
         if (!replies.get(1).equals(Arrays.asList(0, adv, 5, "success"))) throw new AssertionError("Write status");
+        probe.shortReplies = true;
+        Transfer shortRead = probe.new Transfer(1, replies::add);
+        shortRead.begin(oldGatt, target);
+        probe.completeTransfer(oldGatt, target, true, adv, 0);
+        if (replies.get(2) != adv) throw new AssertionError("Raw read bytes");
+        Transfer shortWrite = probe.new Transfer(2, replies::add);
+        shortWrite.packets.add(adv);
+        shortWrite.begin(oldGatt, target);
+        probe.onCharacteristicWrite(oldGatt, target, 0);
+        if (!Integer.valueOf(0).equals(replies.get(3))) throw new AssertionError("Write ack");
+        Transfer failed = probe.new Transfer(2, replies::add);
+        failed.packets.add(adv);
+        failed.begin(oldGatt, target);
+        probe.onCharacteristicWrite(oldGatt, target, 5);
+        if (!replies.get(4).equals(Arrays.asList(0, adv, 5, "success"))) throw new AssertionError("Error details");
         for (int fail : new int[]{0, 7}) {
             Transfer burst = probe.new Transfer(3, replies::add);
             burst.packets.addAll(Arrays.asList(new byte[]{1}, new byte[]{2}, new byte[]{3}));

@@ -24,6 +24,7 @@ export default class BleDataChannel {
   private enabled: boolean = false;
   private streaming: boolean = false;
   private compact: boolean = false;
+  private shortReplies: boolean = false;
   private targets: Map<number, Object[]> = new Map();
   private plugin: FlutterBluePlusOhosPlugin;
 
@@ -36,11 +37,12 @@ export default class BleDataChannel {
     this.data.setMessageHandler(this);
   }
 
-  reset(streaming: boolean = false, compact: boolean = false): void {
+  reset(version: number = 0): void {
     this.targets.clear();
-    this.compact = compact;
+    this.shortReplies = version === 4;
+    this.compact = this.shortReplies || version === 3;
     this.enabled = false;
-    this.streaming = streaming;
+    this.streaming = this.compact || version === 2;
   }
 
   detach(): void {
@@ -94,7 +96,7 @@ export default class BleDataChannel {
   onMessage(message: Object, reply: Reply<Object>): void {
     if (message === 0) {
       this.enabled = true;
-      reply.reply(this.compact ? 15 : this.streaming ? 7 : 3);
+      reply.reply(this.shortReplies ? 31 : this.compact ? 15 : this.streaming ? 7 : 3);
       return;
     }
     const frame = this.compact ? this.expandPacket(message) : message as Object[];
@@ -126,6 +128,7 @@ export default class BleDataChannel {
     args.set('characteristic_uuid', frame[4]);
     args.set('instance_id', frame[5]);
     args.set('inline_reply', 1);
+    if (this.shortReplies) args.set('short_reply', 1);
     if (op === 2) {
       args.set('write_type', frame[6]);
       args.set('allow_long_write', frame[7]);

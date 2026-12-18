@@ -117,6 +117,13 @@ class BluetoothCharacteristic {
     return hasNotify || hasIndicate;
   }
 
+  bool _matches(BmCharacteristicData event) =>
+      event.remoteId == remoteId &&
+      event.primaryServiceUuid == primaryServiceUuid &&
+      event.serviceUuid == serviceUuid &&
+      event.characteristicUuid == characteristicUuid &&
+      event.instanceId == instanceId;
+
   /// read a characteristic
   Future<List<int>> read({Duration timeout = const Duration(seconds: 15)}) async {
     // check connected
@@ -142,22 +149,18 @@ class BluetoothCharacteristic {
         instanceId: instanceId,
       );
 
-      // Start listening now, before invokeMethod, to ensure we don't miss the response
-      Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnReceivedStream ??=
-          FlutterBluePlusPlatform.instance.onCharacteristicReceived.where((p) =>
-              !p.isNotification &&
-              p.remoteId == remoteId &&
-              p.primaryServiceUuid == primaryServiceUuid &&
-              p.serviceUuid == serviceUuid &&
-              p.characteristicUuid == characteristicUuid &&
-              p.instanceId == instanceId)));
-
-      // invoke
-      await scope.invoke(
-          () => FlutterBluePlus._invokePlatform(() => FlutterBluePlusPlatform.instance.readCharacteristic(request)));
-
-      // wait for response
-      BmCharacteristicData response = await scope.wait(futureResponse);
+      final platform = FlutterBluePlusPlatform.instance;
+      final inline = platform is BmInlineTransport ? (platform as BmInlineTransport).inlineTransport : null;
+      final BmCharacteristicData response;
+      if (inline != null) {
+        response = await scope.invoke(() => inline.readInline(request));
+      } else {
+        // A separate event can precede the method's return.
+        final pending = scope.first(_cachedOnReceivedStream ??=
+            platform.onCharacteristicReceived.where((event) => !event.isNotification && _matches(event)));
+        await scope.invoke(() => FlutterBluePlus._invokePlatform(() => platform.readCharacteristic(request)));
+        response = await scope.wait(pending);
+      }
 
       // failed?
       if (!response.success) {
@@ -296,23 +299,16 @@ class BluetoothCharacteristic {
       value: value,
     );
 
-    // Start listening now, before invokeMethod, to ensure we don't miss the response
-    Future<BmCharacteristicData> futureResponse = scope.first((_cachedOnWrittenStream ??=
-        FlutterBluePlusPlatform.instance.onCharacteristicWritten.where((p) =>
-            p.remoteId == remoteId &&
-            p.primaryServiceUuid == primaryServiceUuid &&
-            p.serviceUuid == serviceUuid &&
-            p.characteristicUuid == characteristicUuid &&
-            p.instanceId == instanceId)));
-
-    // invoke
-    await scope.invoke(
-        () => FlutterBluePlus._invokePlatform(() => FlutterBluePlusPlatform.instance.writeCharacteristic(request)));
-
-    // wait for response so that we can:
-    //  1. check for success (writeWithResponse)
-    //  2. wait until the packet has been sent, to prevent iOS & Android dropping packets (writeWithoutResponse)
-    BmCharacteristicData response = await scope.wait(futureResponse);
+    final platform = FlutterBluePlusPlatform.instance;
+    final inline = platform is BmInlineTransport ? (platform as BmInlineTransport).inlineTransport : null;
+    final BmCharacteristicData response;
+    if (inline != null) {
+      response = await scope.invoke(() => inline.writeInline(request));
+    } else {
+      final pending = scope.first(_cachedOnWrittenStream ??= platform.onCharacteristicWritten.where(_matches));
+      await scope.invoke(() => FlutterBluePlus._invokePlatform(() => platform.writeCharacteristic(request)));
+      response = await scope.wait(pending);
+    }
 
     // failed?
     if (!response.success) {
