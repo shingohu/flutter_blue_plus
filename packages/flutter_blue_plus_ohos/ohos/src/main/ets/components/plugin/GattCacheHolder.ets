@@ -21,6 +21,27 @@ import BleUtils from './BleUtils';
 export class GattWriteBurst {
   token: number;
   packets: Uint8Array[];
+  sent: number = 0;
+  private static readonly REFILL_THRESHOLD: number = 4;
+  private refill?: (active: boolean) => void;
+
+  // Delay only the next append request. Existing writes keep draining.
+  deferRefill(reply: (active: boolean) => void): boolean {
+    if (this.refill || this.packets.length === 32 || this.packets.length - this.sent <= GattWriteBurst.REFILL_THRESHOLD) return false;
+    this.refill = reply;
+    return true;
+  }
+
+  releaseRefill(active: boolean): void {
+    const reply = this.refill;
+    if (!reply || (active && this.packets.length - this.sent > GattWriteBurst.REFILL_THRESHOLD)) return;
+    this.refill = undefined;
+    try {
+      reply(active);
+    } catch (e) {
+      BleUtils.log(hilog.LogLevel.WARN, 'Could not send refill reply');
+    }
+  }
 
   constructor(token: number, packets: Uint8Array[]) {
     this.token = token;
@@ -165,6 +186,7 @@ export default class GattCacheHolder {
   }
 
   private clearWritesForDevice(remoteId: string): void {
+    this.bursts.get(remoteId)?.releaseRefill(false);
     this.bursts.delete(remoteId);
     const prefix = remoteId + ':';
     this.writeChrMap.forEach((_value, key) => {
@@ -181,6 +203,7 @@ export default class GattCacheHolder {
       session.active = false;
       if (!this.gattLockMap.has(remoteId)) this.sessions.delete(remoteId);
     });
+    this.bursts.forEach((burst: GattWriteBurst) => burst.releaseRefill(false));
     this.bursts.clear();
     this.mtuMap.clear();
     this.writeChrMap.clear();

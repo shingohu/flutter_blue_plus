@@ -64,7 +64,11 @@ export default class BleCharacteristicManager {
 
   cancelBurst(remote: string, token: number): void {
     const bursts = this.plugin.gattCache.bursts;
-    if (bursts.get(remote)?.token === token) bursts.delete(remote);
+    const burst = bursts.get(remote);
+    if (burst && burst.token === token) {
+      burst.releaseRefill(false);
+      bursts.delete(remote);
+    }
   }
 
   async writeBurst(args: Map<string, Object>, packets: Uint8Array[], token: number,
@@ -86,7 +90,6 @@ export default class BleCharacteristicManager {
     }
     const revision = session.servicesRevision;
     const deadline = Date.now() + timeoutMs;
-    let sent = 0;
     const burst = new GattWriteBurst(token, packets);
     cache.bursts.set(remote, burst);
     try {
@@ -99,8 +102,8 @@ export default class BleCharacteristicManager {
         for (const packet of packets) {
           if (!this.validateWritePayload(packet, 1, false, remote, result)) return;
         }
-        while (sent < packets.length) {
-          const packet = packets[sent];
+        while (burst.sent < packets.length) {
+          const packet = packets[burst.sent];
           session.assertCurrent(revision);
           if (cache.bursts.get(remote) !== burst || Date.now() >= deadline) {
             throw new Error('Burst cancelled or timed out');
@@ -108,15 +111,17 @@ export default class BleCharacteristicManager {
           characteristic.characteristicValue = BleUtils.typedArrayToBuffer(packet);
           await gatt.writeCharacteristicValue(characteristic, type);
           session.assertCurrent(revision);
-          sent++;
+          burst.sent++;
+          burst.releaseRefill(true);
         }
         if (cache.bursts.get(remote) === burst) cache.bursts.delete(remote);
-        result.success([3, sent, 0, '']);
+        result.success([3, burst.sent, 0, '']);
       }, session);
     } catch (e) {
       const error = e as BusinessError;
-      result.success([3, sent, error.code || -1, error.message || 'Write failed']);
+      result.success([3, burst.sent, error.code || -1, error.message || 'Write failed']);
     } finally {
+      burst.releaseRefill(false);
       if (cache.bursts.get(remote) === burst) cache.bursts.delete(remote);
     }
   }

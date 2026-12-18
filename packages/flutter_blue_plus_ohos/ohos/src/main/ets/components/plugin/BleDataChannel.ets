@@ -108,8 +108,11 @@ export default class BleDataChannel {
     const remote = frame[1] as string;
     const result = new DataResult(reply);
     if (op === 6 && this.streaming && frame.length === 5) {
-      result.success(this.plugin.characteristicManager.appendBurst(remote, frame[2] as number,
-        frame[3] as number, frame[4] as Uint8Array[]));
+      const accepted = this.plugin.characteristicManager.appendBurst(remote, frame[2] as number,
+        frame[3] as number, frame[4] as Uint8Array[]);
+      if (accepted && this.shortReplies &&
+        this.plugin.gattCache.bursts.get(remote)?.deferRefill((active: boolean) => result.success(active))) return;
+      result.success(accepted);
       return;
     }
     if (op === 4) {

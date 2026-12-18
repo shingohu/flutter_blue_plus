@@ -468,3 +468,51 @@ test('short replies include only read bytes or write status after GATT completio
   assert.equal(events.length, 0);
   assert.equal(plugin.gattCache.writeChrMap.size, 0);
 });
+
+test('live refill waits for queue space and settles exactly once on every exit', { timeout: 5000 }, async () => {
+  for (const action of ['drain', 'cancel', 'invalidate', 'disconnect', 'detach', 'fail']) {
+    const { load, plugin, characteristic, gatt } = fixture();
+    characteristic.properties.writeNoResponse = true;
+    const Channel = load('./BleDataChannel').default;
+    const channel = new Channel({ getBinaryMessenger: () => ({}) }, plugin);
+    channel.reset(4);
+    const block = deferred(), started = deferred(), third = deferred(), finish = deferred();
+    const sent = [];
+    gatt.writeCharacteristicValue = async target => {
+      sent.push(new Uint8Array(target.characteristicValue)[0]);
+      if (sent.length === 1) {
+        started.resolve();
+        await block.promise;
+        if (action === 'fail') throw new Error('radio rejected');
+      }
+      if (sent.length === 3) { third.resolve(); await finish.promise; }
+    };
+    const data = n => new Uint8Array([n]);
+    const signals = [];
+    const reply = { reply: value => signals.push(value) };
+    const completed = result();
+    const task = plugin.characteristicManager.writeBurst(request().args, [data(0)], 41, 1000, completed);
+    await started.promise;
+    channel.onMessage([6, 'device', 41, 1, [data(1), data(2), data(3)]], reply);
+    assert.deepEqual(signals, [true]);
+    channel.onMessage([6, 'device', 41, 4, [data(4), data(5)]], reply);
+    assert.deepEqual(signals, [true]);
+    if (action === 'cancel') plugin.characteristicManager.cancelBurst('device', 41);
+    if (action === 'invalidate') plugin.gattCache.invalidateServices('device');
+    if (action === 'disconnect') plugin.gattCache.clearForDevice('device');
+    if (action === 'detach') plugin.gattCache.clearAll();
+    if (action !== 'drain' && action !== 'fail') assert.deepEqual(signals, [true, false]);
+    block.resolve();
+    if (action === 'drain') {
+      await third.promise;
+      assert.deepEqual(signals, [true, true]);
+      assert.equal(completed.replies.length, 0);
+    }
+    finish.resolve();
+    await task;
+    assert.deepEqual(signals, [true, action === 'drain']);
+    assert.equal(completed.replies.length, 1);
+    assert.equal(plugin.gattCache.bursts.size, 0);
+    assert.deepEqual(sent, action === 'drain' ? [0, 1, 2, 3, 4, 5] : [0]);
+  }
+});

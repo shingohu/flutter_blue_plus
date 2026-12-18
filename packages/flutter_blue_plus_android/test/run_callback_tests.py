@@ -206,6 +206,30 @@ public class AndroidReviewProbe {
         probe.onCharacteristicWrite(oldGatt, target, 0);
         if (!replies.get(replies.size()-1).equals(Arrays.asList(3, 2, 0, "success")))
             throw new AssertionError("Combined completion");
+        for (int stop : new int[]{0, 1, 2, 3}) {
+            Transfer paced = probe.new Transfer(3, replies::add);
+            paced.packets.addAll(Collections.nCopies(4, new byte[]{1}));
+            List<Object> signals = new ArrayList<>();
+            if (paced.deferRefill(signals::add)) throw new AssertionError("Short queue must not wait");
+            paced.packets.addAll(Collections.nCopies(2, new byte[]{2}));
+            paced.deadline = stop == 3 ? 1 : 100;
+            paced.begin(oldGatt, target);
+            if (!paced.deferRefill(signals::add)) throw new AssertionError("Missing refill backpressure");
+            if (stop == 1) probe.abortTransfer(oldGatt);
+            else if (stop == 2) probe.onCharacteristicWrite(oldGatt, target, 5);
+            else {
+                probe.onCharacteristicWrite(oldGatt, target, 0);
+                if (stop == 0) {
+                    if (!signals.isEmpty()) throw new AssertionError("Refill released early");
+                    probe.onCharacteristicWrite(oldGatt, target, 0);
+                    if (!signals.equals(List.of(true))) throw new AssertionError("Refill threshold");
+                    for (int i=0; i<4; i++) probe.onCharacteristicWrite(oldGatt, target, 0);
+                }
+            }
+            if (!signals.equals(List.of(stop == 0)) || !probe.transfers.isEmpty())
+                throw new AssertionError("One refill response per admission");
+        }
+        System.out.println("PASS: live queue refill on progress, cancel, failure and deadline");
         CharacteristicIdentity id = new CharacteristicIdentity(new HashMap<>(), 1);
         NotificationBatch batch = new NotificationBatch(id, adv);
         if (!batch.frame("device").get(0).equals(5) ||

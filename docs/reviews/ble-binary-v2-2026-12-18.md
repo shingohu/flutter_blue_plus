@@ -187,3 +187,77 @@ The follow-up regression suite covers 148 Flutter tests and 39 OHOS tests.
 Windows validation covers Dart transport tests and host syntax checks of
 the message dispatcher. The WinRT async GATT code still requires a Windows
 build and hardware validation.
+
+## Lifecycle and native queue follow-up
+
+Connected operations reuse the adapter and connection subscriptions that
+maintain the Dart caches when both streams match. A device has at most one
+active operation under its lock. Every invocation still owns its deadline,
+completion and cancellation state. A different stream source keeps dedicated
+listeners. An uncontended mutex no longer allocates a waiter queue.
+
+The lifecycle test counts subscriptions across 200 queued reads. The shared
+path creates zero additional adapter or connection subscriptions, saving two
+per request. It verifies that one disconnect leaves the other device active
+and adapter shutdown fails both. Dart changes apply to all seven platforms.
+
+### Android queue experiment
+
+A temporary NE2211 release harness compared Android's default data-channel
+handler with a serial background task queue. It intercepted writes to a
+simulated device before GATT submission. Each block measured 1,000 writes
+after 50 warm-ups. A main-thread workload ran for 8 ms, then posted its next
+run with an 8 ms delay. In default, background, background, default order the
+loaded p99 times were 8303, 8460, 8447 and 8364 µs. Idle background p99
+also exceeded the default in both paired trials. Production keeps the
+default handler.
+
+A separate synthetic comparison toggled lifecycle sharing. Loaded p99 was
+8383–8423 µs with dedicated subscriptions and 8353–8424 µs with sharing.
+Loaded p95 varied substantially and was higher in three shared blocks.
+The justification for sharing is the measured reduction in listener churn.
+There is no reliable improvement in tail latency under that workload.
+
+On a single LK_U186 connection the same release harness alternated
+dedicated, shared, shared and dedicated listeners in 50-read blocks. Each
+mode completed 100 reads. The public read p50 was 60.266 ms dedicated and
+60.084 ms shared. The p95 was 66.370 and 66.840 ms respectively. Within
+blocks the median callback-to-next-request interval was 2.604 and 2.586 ms.
+All 200 results reached the matching characteristic. A separate 150-read
+smoke test also passed. Radio timing remained the dominant cost.
+
+### Live write admission
+
+On Android and OHOS with protocol 31, an accepted append to a batch with
+more than four outstanding packets can keep its admission reply pending.
+The native queue continues submitting writes. Once four packets remain,
+Dart can send the accumulated suffix in one message. A full 32-packet batch
+needs no refill. Cancellation, errors and session teardown release pending
+admission. Only the original batch completion count acknowledges bytes.
+No timer delays the first packet. Ordinary writes, fixed batches and the
+32-packet fairness boundary retain their existing behavior.
+
+Darwin drains on CoreBluetooth readiness. Windows retains its existing
+asynchronous write loop. Linux and Web keep their direct paths. These
+platforms keep their prior packet scheduling.
+
+The NE2211 harness simulated a 5 ms native completion delay and a producer
+requesting a 1 ms interval. Each run verified the order of 256 packets.
+Four interleaved runs per mode counted all requests, including attempted
+appends. Each run used eight initial batches, with no rejected appends.
+
+| Admission | Requests per run | Elapsed ms per run |
+| --- | --- | --- |
+| Immediate | 256, 256, 256, 256 | 1295, 1361, 1371, 1374 |
+| At four remaining | 91, 89, 91, 89 | 1327, 1361, 1340, 1335 |
+
+This workload used 64.8% fewer outbound messages. Elapsed time remained
+similar. With a 2 ms simulated completion delay and the same producer,
+the queue often stayed shallow and both modes needed 256 accepted requests.
+These measurements describe channel traffic, not peripheral throughput.
+
+Regression validation covered nine Dart libraries, 148 Flutter tests, 40
+OHOS tests, an OHOS debug HAR, Android JVM callback tests, Darwin native
+tests, iOS syntax, host C++ dispatcher syntax and a Web release build.
+The test APK was removed after each run. Only Android used a physical
+peripheral, limited to service discovery and Device Name reads.

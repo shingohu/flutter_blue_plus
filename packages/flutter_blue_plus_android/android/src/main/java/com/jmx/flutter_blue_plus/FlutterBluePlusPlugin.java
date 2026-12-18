@@ -335,6 +335,8 @@ public class FlutterBluePlusPlugin implements
         final int op;
         final boolean shortReply = shortReplies;
         final List<byte[]> packets = new ArrayList<>();
+        private static final int REFILL_THRESHOLD = 4;
+        private BasicMessageChannel.Reply<Object> refill;
         int id;
         int completed;
         long deadline;
@@ -353,6 +355,28 @@ public class FlutterBluePlusPlugin implements
             }
             for (Object packet : extra) packets.add((byte[]) packet);
             return true;
+        }
+
+        // Admission never stalls the GATT pump. When it already has enough
+        // packets, let Dart combine subsequent arrivals until four remain.
+        // Only the original burst reply commits a completed prefix.
+        boolean deferRefill(BasicMessageChannel.Reply<Object> response) {
+            if (!shortReply || refill != null || packets.size() == 32 ||
+                    packets.size() - completed <= REFILL_THRESHOLD) return false;
+            refill = response;
+            return true;
+        }
+
+        void releaseRefill(boolean active) {
+            if (refill == null || (active && packets.size() - completed > REFILL_THRESHOLD)) return;
+            BasicMessageChannel.Reply<Object> response = refill;
+            refill = null;
+            try {
+                response.reply(active);
+            } catch (RuntimeException e) {
+                // A lost flow-control reply cannot undo a submitted GATT write.
+                log(LogLevel.ERROR, "Could not send refill reply: " + e);
+            }
         }
 
         void begin(BluetoothGatt gatt, BluetoothGattCharacteristic target) {
@@ -450,6 +474,7 @@ public class FlutterBluePlusPlugin implements
                         accepted = streaming && t != null && t.append((int) frame.get(2), (int) frame.get(3),
                             (List<?>) frame.get(4), getMaxPayload(remote,
                                 BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE, false));
+                        if (accepted && t.deferRefill(reply)) return;
                     } else if (t != null && t.op == 3 && t.id == (int) frame.get(2)) {
                         abortTransfer(gatt);
                     }
@@ -489,7 +514,10 @@ public class FlutterBluePlusPlugin implements
 
     private void abortTransfer(BluetoothGatt gatt) {
         Transfer t = transfers.remove(gatt);
-        if (t != null) t.error("transport", "GATT session ended", t.completed);
+        if (t != null) {
+            t.releaseRefill(false);
+            t.error("transport", "GATT session ended", t.completed);
+        }
     }
 
     // Called under mMethodCallMutex. Advance only on a successful callback.
@@ -517,7 +545,10 @@ public class FlutterBluePlusPlugin implements
                 try {
                     error = submitWrite(gatt, c, t.packets.get(t.completed),
                             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-                    if (error == null) return true;
+                    if (error == null) {
+                        t.releaseRefill(true);
+                        return true;
+                    }
                 } catch (RuntimeException e) {
                     error = e.toString();
                 }
@@ -525,6 +556,7 @@ public class FlutterBluePlusPlugin implements
             status = -1;
         }
         transfers.remove(gatt);
+        t.releaseRefill(false);
         t.success(Arrays.asList(3, t.completed, status, error));
         return true;
     }
