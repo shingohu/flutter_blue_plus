@@ -3,7 +3,7 @@ part of '../flutter_blue_plus.dart';
 // dart is single threaded, but still has task switching.
 // this mutex lets a single task through at a time.
 class _Mutex {
-  final Queue<_MutexWaiter> _waiters = Queue();
+  Queue<_MutexWaiter>? _waiters;
   final void Function()? onIdle;
   bool _taken = false;
 
@@ -15,10 +15,11 @@ class _Mutex {
       return Future.value(true);
     }
     final waiter = _MutexWaiter();
-    _waiters.add(waiter);
+    final waiters = _waiters ??= Queue<_MutexWaiter>();
+    waiters.add(waiter);
     if (timeout != null) {
       waiter.timer = Timer(timeout, () {
-        _waiters.remove(waiter);
+        waiters.remove(waiter);
         waiter.result.completeError(FlutterBluePlusException(
             ErrorPlatform.fbp, function, FbpErrorCode.timeout.index, "Timed out waiting for the operation queue"));
       });
@@ -27,8 +28,9 @@ class _Mutex {
   }
 
   bool give() {
-    if (_waiters.isNotEmpty) {
-      final next = _waiters.removeFirst();
+    final waiters = _waiters;
+    if (waiters != null && waiters.isNotEmpty) {
+      final next = waiters.removeFirst();
       next.timer?.cancel();
       next.result.complete(true);
     } else {

@@ -7,8 +7,10 @@ import 'package:flutter_test/flutter_test.dart';
 class Counted<T> {
   final controller = StreamController<T>.broadcast();
   int active = 0;
+  int created = 0;
   late final Stream<T> stream = Stream<T>.multi((out) {
     active++;
+    created++;
     final sub = controller.stream.listen(
       out.addSync,
       onError: out.addErrorSync,
@@ -55,6 +57,7 @@ final class AuditPlatform extends FlutterBluePlusPlatform {
         errorString: ''));
     return true;
   }
+
   @override
   Future<bool> readDescriptor(BmReadDescriptorRequest request) async =>
       throw StateError('descriptor rejected');
@@ -257,12 +260,68 @@ void main() {
     platform.nativeGate = null;
     expect(await owner, [99]);
     await next;
+    final connectionListens = platform.connection.created;
+    final adapterListens = platform.adapter.created;
     final start = platform.reads;
     final burst =
         await Future.wait(List.generate(200, (_) => characteristic.read()));
     expect(burst.map((value) => value.single),
         List.generate(200, (i) => start + i + 1));
     checkClean();
+    expect(platform.connection.created, connectionListens);
+    expect(platform.adapter.created, adapterListens);
+
+    // Device-specific interruption must leave concurrent GATT operations alone.
+    const otherId = DeviceIdentifier('other');
+    final other = BluetoothCharacteristic(
+        remoteId: otherId,
+        serviceUuid: Guid('180f'),
+        characteristicUuid: Guid('2a19'));
+    platform.connection.controller.add(BmConnectionStateResponse(
+        remoteId: otherId,
+        connectionState: BmConnectionStateEnum.connected,
+        disconnectReasonCode: null,
+        disconnectReasonString: null));
+    await Future<void>.delayed(Duration.zero);
+    platform.nativeGate = Completer<bool>();
+    final disconnected = expectLater(
+        characteristic.read(), throwsA(isA<FlutterBluePlusException>()));
+    final surviving = other.read();
+    await Future<void>.delayed(Duration.zero);
+    expect(platform.connection.active, connectionBase);
+    expect(platform.adapter.active, adapterBase);
+    await state(BmConnectionStateEnum.disconnected);
+    await disconnected;
+    platform.received.controller.add(BmCharacteristicData(
+        remoteId: otherId,
+        primaryServiceUuid: null,
+        serviceUuid: Guid('180f'),
+        characteristicUuid: Guid('2a19'),
+        instanceId: 0,
+        value: [42],
+        success: true,
+        errorCode: 0,
+        errorString: ''));
+    platform.nativeGate!.complete(true);
+    expect(await surviving, [42]);
+    await state(BmConnectionStateEnum.connected);
+    platform.nativeGate = Completer<bool>();
+    final both = [characteristic, other]
+        .map((c) =>
+            expectLater(c.read(), throwsA(isA<FlutterBluePlusException>())))
+        .toList();
+    await Future<void>.delayed(Duration.zero);
+    platform.adapter.controller.add(
+        BmBluetoothAdapterState(adapterState: BmAdapterStateEnum.turningOff));
+    await Future.wait(both);
+    platform.nativeGate!
+        .completeError(StateError('late rejection after adapter shutdown'));
+    platform.nativeGate = null;
+    platform.adapter.controller
+        .add(BmBluetoothAdapterState(adapterState: BmAdapterStateEnum.on));
+    await reconnect();
+    checkClean();
+
     platform.failAdapterListen = true;
     await expectLater(characteristic.read(), throwsStateError);
     platform.failAdapterListen = false;

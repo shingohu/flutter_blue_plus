@@ -592,8 +592,12 @@ class FlutterBluePlus {
     }
 
     // keep track of adapter states
-    FlutterBluePlusPlatform.instance.onAdapterStateChanged.listen((r) {
+    final adapter = FlutterBluePlusPlatform.instance.onAdapterStateChanged;
+    adapter.listen((r) {
       _adapterStateNow = r.adapterState;
+      if (r.adapterState == BmAdapterStateEnum.off || r.adapterState == BmAdapterStateEnum.turningOff) {
+        _OperationScope._onAdapterOff();
+      }
       if (isScanningNow && r.adapterState != BmAdapterStateEnum.on) {
         _stopScan(invokePlatform: false);
       }
@@ -606,13 +610,15 @@ class FlutterBluePlus {
           });
         }
       }
-    });
+    }, onError: _OperationScope._onStreamError);
+    _OperationScope._adapter = adapter;
 
     // keep track of connection states
-    FlutterBluePlusPlatform.instance.onConnectionStateChanged.listen((r) {
+    final connections = FlutterBluePlusPlatform.instance.onConnectionStateChanged;
+    connections.listen((r) {
       _connectionStates[r.remoteId] = r;
       if (r.connectionState == BmConnectionStateEnum.disconnected) {
-        _OperationScope._needsReconnect.remove(r.remoteId);
+        _OperationScope._onDisconnect(r.remoteId);
         // clear mtu
         _mtuValues.remove(r.remoteId);
 
@@ -644,7 +650,8 @@ class FlutterBluePlus {
           }
         }
       }
-    });
+    }, onError: _OperationScope._onStreamError);
+    _OperationScope._connections = connections;
 
     // keep track of device name
     FlutterBluePlusPlatform.instance.onNameChanged.listen((r) {
