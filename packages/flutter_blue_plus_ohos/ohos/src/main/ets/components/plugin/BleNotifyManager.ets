@@ -16,12 +16,19 @@
 
 import { MethodCall, MethodResult } from '@ohos/flutter_ohos';
 import { ble } from '@kit.ConnectivityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import BleUtils from './BleUtils';
 import BleGattShared, { ChrFound, GattWriteContext, GattWriteTarget } from './BleGattShared';
 import FlutterBluePlusOhosPlugin from './FlutterBluePlusOhosPlugin';
 import HexUtil from './HexUtil';
+
+interface NotificationIdentity {
+  serviceUuid: string;
+  characteristicUuid: string;
+  primaryUuid: string | null;
+  instanceId: number;
+}
 
 /**
  * 蓝牙通知（Notify/Indicate）管理器。
@@ -92,6 +99,8 @@ export default class BleNotifyManager {
     // 多设备相同 UUID 不串台。
     const session = this.plugin.gattCache.sessionFor(deviceId, gatt,
       this.plugin.connectionManager.connectedDevices);
+    const identities = new Map<number, NotificationIdentity>();
+    let identityRevision = session.servicesRevision;
     let callback = async (characteristicChangeReq: ble.BLECharacteristic) => {
       const revision = session.servicesRevision;
       try {
@@ -108,7 +117,11 @@ export default class BleNotifyManager {
         }
         session.assertCurrent(revision);
         if (this.plugin.isDetached) return;
-        this.onCharacteristicReceived(deviceId, services, characteristicChangeReq);
+        if (identityRevision !== revision) {
+          identities.clear();
+          identityRevision = revision;
+        }
+        this.onCharacteristicReceived(deviceId, services, characteristicChangeReq, identities);
       } catch (e) {
         BleUtils.log(hilog.LogLevel.ERROR,
           `onCharacteristicChange: failed for ${deviceId}: ${JSON.stringify(e)}`);
@@ -380,7 +393,7 @@ export default class BleNotifyManager {
    * @param characteristic - 到达的特征
    */
   onCharacteristicReceived(address: string, services: ble.GattService[],
-    characteristic: ble.BLECharacteristic): void {
+    characteristic: ble.BLECharacteristic, identities?: Map<number, NotificationIdentity>): void {
     let serviceUuid: string = BleUtils.uuidStr(characteristic.serviceUuid);
     let characteristicUuid: string = BleUtils.uuidStr(characteristic.characteristicUuid);
     // Generic Attribute service 0x1801
@@ -394,16 +407,26 @@ export default class BleNotifyManager {
         this.plugin.channel?.invokeMethod('OnServicesReset', response);
       }
     }
-    let primaryService: ble.GattService | null = BleGattShared.getPrimaryService(services, characteristic);
+    // Cloned callbacks on older APIs have no reliable key. Keep the full ambiguity check.
+    const handle = deviceInfo.sdkApiVersion >= 18 ? characteristic.characteristicValueHandle ?? 0 : 0;
+    let identity = handle > 0 ? identities?.get(handle) : undefined;
+    if (identity === undefined || identity.serviceUuid !== serviceUuid ||
+      identity.characteristicUuid !== characteristicUuid) {
+      const primary = BleGattShared.getPrimaryService(services, characteristic);
+      identity = {
+        serviceUuid: serviceUuid,
+        characteristicUuid: characteristicUuid,
+        primaryUuid: primary ? BleUtils.uuidStr(primary.serviceUuid) : null,
+        instanceId: BleGattShared.instanceForPrimary(characteristic, services, primary)
+      } as NotificationIdentity;
+      if (handle > 0) identities?.set(handle, identity);
+    }
     let response: Map<string, string | number | Uint8Array> = new Map<string, string | number | Uint8Array>();
     response.set('remote_id', address);
-    if (primaryService != null) {
-      response.set('primary_service_uuid', BleUtils.uuidStr(primaryService.serviceUuid));
-    }
+    if (identity.primaryUuid !== null) response.set('primary_service_uuid', identity.primaryUuid);
     response.set('service_uuid', serviceUuid);
     response.set('characteristic_uuid', characteristicUuid);
-    let instanceId: number = BleGattShared.getInstanceId(characteristic, services);
-    response.set('instance_id', instanceId);
+    response.set('instance_id', identity.instanceId);
     let characteristicValue: Uint8Array = new Uint8Array(characteristic.characteristicValue);
     response.set('value', characteristicValue);
     response.set('success', 1);

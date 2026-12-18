@@ -449,13 +449,19 @@ class FlutterBluePlus {
       // start by pushing an empty array
       _scanResults.add([]);
 
-      List<ScanResult> output = [];
+      final output = <ScanResult>[];
+      final positions = <DeviceIdentifier, int>{};
 
       // listen & push to `scanResults` stream
       _scanSubscription = outputStream.listen((BmScanResponse? response) {
         if (response == null) {
           // if null, this is just a periodic update to remove old results
-          if (output._removeWhere((elm) => DateTime.now().difference(elm.timeStamp) > removeIfGone!)) {
+          final cutoff = DateTime.now().subtract(removeIfGone!);
+          if (output._removeWhere((elm) => elm.timeStamp.isBefore(cutoff))) {
+            positions.clear();
+            for (var i = 0; i < output.length; i++) {
+              positions[output[i].device.remoteId] = i;
+            }
             _scanResults.add(List.from(output)); // push to stream
           }
         } else {
@@ -486,7 +492,13 @@ class FlutterBluePlus {
               _scanResults.add([sr]);
             } else {
               // add result to output
-              output.addOrUpdate(sr);
+              final index = positions[bm.remoteId];
+              if (index == null) {
+                positions[bm.remoteId] = output.length;
+                output.add(sr);
+              } else {
+                output[index] = sr;
+              }
             }
           }
 

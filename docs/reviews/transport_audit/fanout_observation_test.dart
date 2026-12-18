@@ -18,13 +18,18 @@ class CountingIdentifier extends DeviceIdentifier {
 
 final class FanoutPlatform extends FlutterBluePlusPlatform {
   final received = StreamController<BmCharacteristicData>.broadcast();
+  int forwarded = 0;
   @override
-  Stream<BmCharacteristicData> get onCharacteristicReceived => received.stream;
+  Stream<BmCharacteristicData> get onCharacteristicReceived =>
+      received.stream.map((event) {
+        forwarded++;
+        return event;
+      });
 }
 
 void main() {
   test(
-    'production public notification streams filter once per active listener',
+    'public notification streams share a single upstream subscription',
     () async {
       for (final count in [10, 100, 500]) {
         final platform = FanoutPlatform();
@@ -62,9 +67,9 @@ void main() {
         }
         await Future<void>.delayed(Duration.zero);
         expect(delivered, 100);
-        expect(CountingIdentifier.comparisons, count * 100);
+        expect(platform.forwarded, 100);
         print(
-          'AUDIT fanout listeners=$count events=100 routePredicates=${CountingIdentifier.comparisons}',
+          'AUDIT fanout listeners=$count events=100 upstream=${platform.forwarded} idComparisons=${CountingIdentifier.comparisons}',
         );
         for (final subscription in subscriptions) {
           await subscription.cancel();

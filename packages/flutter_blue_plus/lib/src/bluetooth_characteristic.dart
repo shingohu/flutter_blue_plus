@@ -86,31 +86,14 @@ class BluetoothCharacteristic {
   ///   - anytime a notification arrives (if subscribed)
   ///   - and when first listened to, it re-emits the last value for convenience
   Stream<List<int>> get lastValueStream => _mergeStreams([
-        FlutterBluePlusPlatform.instance.onCharacteristicReceived,
-        FlutterBluePlusPlatform.instance.onCharacteristicWritten
-      ])
-          .where((p) =>
-              p.remoteId == remoteId &&
-              p.primaryServiceUuid == primaryServiceUuid &&
-              p.serviceUuid == serviceUuid &&
-              p.characteristicUuid == characteristicUuid &&
-              p.instanceId == instanceId &&
-              p.success == true)
-          .map((c) => c.value)
-          .newStreamWithInitialValue(lastValue);
+        onValueReceived,
+        _writtenValues.stream(this),
+      ], initialValue: () => lastValue);
 
   /// this stream emits values:
   ///   - anytime `read()` is called
   ///   - anytime a notification arrives (if subscribed)
-  Stream<List<int>> get onValueReceived => FlutterBluePlusPlatform.instance.onCharacteristicReceived
-      .where((p) =>
-          p.remoteId == remoteId &&
-          p.primaryServiceUuid == primaryServiceUuid &&
-          p.serviceUuid == serviceUuid &&
-          p.characteristicUuid == characteristicUuid &&
-          p.instanceId == instanceId &&
-          p.success == true)
-      .map((c) => c.value);
+  Stream<List<int>> get onValueReceived => _receivedValues.stream(this);
 
   /// return true if we're subscribed to this characteristic
   ///   -  you can subscribe using setNotifyValue(true)
@@ -387,5 +370,95 @@ class CharacteristicProperties {
         'notifyEncryptionRequired: $notifyEncryptionRequired, '
         'indicateEncryptionRequired: $indicateEncryptionRequired'
         '}';
+  }
+}
+
+// Keep read/write request waiters separate: they must also see failed responses.
+final _receivedValues = _ValueRouter((p) => p.onCharacteristicReceived);
+final _writtenValues = _ValueRouter((p) => p.onCharacteristicWritten);
+
+class _ValueRouter {
+  final Stream<BmCharacteristicData> Function(FlutterBluePlusPlatform) source;
+  final _routes = Expando<_ValueRoutes>();
+
+  _ValueRouter(this.source);
+
+  Stream<List<int>> stream(BluetoothCharacteristic c) {
+    final platform = FlutterBluePlusPlatform.instance;
+    return Stream.multi((out) {
+      final routes = _routes[platform] ??= _ValueRoutes();
+      routes.listen(source, platform, c, out);
+    }, isBroadcast: true);
+  }
+}
+
+typedef _ValueKey = (DeviceIdentifier, Guid?, Guid, Guid, int);
+typedef _ValueSink = MultiStreamController<List<int>>;
+
+class _ValueRoutes {
+  final _listeners = <_ValueKey, Set<_ValueSink>>{};
+  StreamSubscription<BmCharacteristicData>? _subscription;
+
+  void listen(Stream<BmCharacteristicData> Function(FlutterBluePlusPlatform) source,
+      FlutterBluePlusPlatform platform, BluetoothCharacteristic c, _ValueSink out) {
+    final key = (c.remoteId, c.primaryServiceUuid, c.serviceUuid, c.characteristicUuid, c.instanceId);
+    final group = _listeners.putIfAbsent(key, () => <_ValueSink>{});
+    group.add(out);
+    out.onCancel = () async {
+      group.remove(out);
+      if (group.isNotEmpty || !identical(_listeners[key], group)) return;
+      _listeners.remove(key);
+      if (_listeners.isEmpty) {
+        final subscription = _subscription;
+        _subscription = null;
+        await subscription?.cancel();
+      }
+    };
+    try {
+      _subscription ??= source(platform).listen(_dispatch, onError: _error, onDone: _done);
+    } catch (error, stack) {
+      out.addError(error, stack);
+      out.close();
+    }
+  }
+
+  void _dispatch(BmCharacteristicData event) {
+    if (!event.success || _listeners.isEmpty) return;
+    // Avoid hashing two or three UUIDs on the common single-characteristic path.
+    final key = (event.remoteId, event.primaryServiceUuid, event.serviceUuid, event.characteristicUuid, event.instanceId);
+    final Set<_ValueSink>? group;
+    if (_listeners.length == 1) {
+      if (key != _listeners.keys.first) return;
+      group = _listeners.values.first;
+    } else {
+      group = _listeners[key];
+    }
+    if (group == null) return;
+    if (group.length == 1) {
+      group.first.addSync(event.value);
+    } else {
+      // A synchronous consumer can cancel another listener during dispatch.
+      for (final out in group.toList(growable: false)) {
+        out.addSync(event.value);
+      }
+    }
+  }
+
+  void _error(Object error, StackTrace stack) {
+    for (final group in _listeners.values) {
+      for (final out in group) {
+        out.addError(error, stack);
+      }
+    }
+  }
+
+  void _done() {
+    _subscription = null;
+    for (final group in _listeners.values) {
+      for (final out in group) {
+        out.close();
+      }
+    }
+    _listeners.clear();
   }
 }

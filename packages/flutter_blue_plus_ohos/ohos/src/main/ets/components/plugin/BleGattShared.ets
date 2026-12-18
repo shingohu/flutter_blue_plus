@@ -129,12 +129,17 @@ export default class BleGattShared {
    * @returns 实例 ID
    */
   static getInstanceId(target: ble.BLECharacteristic, services: ble.GattService[]): number {
-    const primary = BleGattShared.getPrimaryService(services, target);
+    return BleGattShared.instanceForPrimary(target, services, BleGattShared.getPrimaryService(services, target));
+  }
+
+  static instanceForPrimary(target: ble.BLECharacteristic, services: ble.GattService[],
+    primary: ble.GattService | null): number {
+    const targetUuid = BleUtils.uuid128(target.characteristicUuid);
     const matches = BleGattShared.matchingServices(primary?.serviceUuid ?? null, target.serviceUuid, services);
     let chars: ble.BLECharacteristic[] = [];
     for (const service of matches) {
       for (const c of service.characteristics) {
-        if (BleUtils.uuid128(c.characteristicUuid) === BleUtils.uuid128(target.characteristicUuid)) chars.push(c);
+        if (BleUtils.uuid128(c.characteristicUuid) === targetUuid) chars.push(c);
       }
     }
     if (chars.length === 0) {
@@ -397,7 +402,7 @@ export default class BleGattShared {
     map.set('characteristic_uuid', BleUtils.uuidStr(characteristic.characteristicUuid));
     let instanceId: number = 0;
     if (gattServices) {
-      instanceId = BleGattShared.getInstanceId(characteristic, gattServices);
+      instanceId = BleGattShared.instanceForPrimary(characteristic, gattServices, primaryService);
     }
     map.set('instance_id', instanceId);
     map.set('descriptors', descriptors);
@@ -449,7 +454,7 @@ export default class BleGattShared {
     map.set('descriptor_uuid', BleUtils.uuidStr(descriptor.descriptorUuid));
     map.set('characteristic_uuid', BleUtils.uuidStr(descriptor.characteristicUuid));
     map.set('service_uuid', BleUtils.uuidStr(descriptor.serviceUuid));
-    let instanceId = BleGattShared.getInstanceId(characteristic!, gattServices);
+    let instanceId = BleGattShared.instanceForPrimary(characteristic, gattServices, primaryService);
     map.set('instance_id', instanceId);
     return map;
   }

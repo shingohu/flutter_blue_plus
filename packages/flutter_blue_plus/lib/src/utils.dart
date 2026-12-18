@@ -365,8 +365,7 @@ extension _StreamNewStreamWithInitialValue<T> on Stream<T> {
   }
 }
 
-// ignore: unused_element
-Stream<T> _mergeStreams<T>(List<Stream<T>> streams) {
+Stream<T> _mergeStreams<T>(List<Stream<T>> streams, {T Function()? initialValue}) {
   StreamController<T> controller = StreamController<T>();
   List<StreamSubscription<T>> subscriptions = [];
 
@@ -394,7 +393,15 @@ Stream<T> _mergeStreams<T>(List<Stream<T>> streams) {
     subscriptions.add(s);
   }
 
-  streams.forEach(subscribeToStream);
+  controller.onListen = () {
+    if (initialValue != null) controller.add(initialValue());
+    try {
+      streams.forEach(subscribeToStream);
+    } catch (error, stack) {
+      handleError(error, stack);
+      handleDone();
+    }
+  };
 
   controller.onCancel = () async {
     await Future.wait(subscriptions.map((s) => s.cancel()));

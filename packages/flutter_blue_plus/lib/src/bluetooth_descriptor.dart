@@ -72,22 +72,16 @@ class BluetoothDescriptor {
   ///   - anytime `read()` is called
   ///   - anytime `write()` is called
   ///   - and when first listened to, it re-emits the last value for convenience
-  Stream<List<int>> get lastValueStream => _mergeStreams(
-          [FlutterBluePlusPlatform.instance.onDescriptorRead, FlutterBluePlusPlatform.instance.onDescriptorWritten])
-      .where((p) =>
-          p.remoteId == remoteId &&
-          p.primaryServiceUuid == primaryServiceUuid &&
-          p.serviceUuid == serviceUuid &&
-          p.characteristicUuid == characteristicUuid &&
-          p.instanceId == instanceId &&
-          p.descriptorUuid == descriptorUuid &&
-          p.success == true)
-      .map((p) => p.value)
-      .newStreamWithInitialValue(lastValue);
+  Stream<List<int>> get lastValueStream => _mergeStreams([
+        onValueReceived,
+        _values(FlutterBluePlusPlatform.instance.onDescriptorWritten),
+      ], initialValue: () => lastValue);
 
   /// this stream emits values:
   ///   - anytime `read()` is called
-  Stream<List<int>> get onValueReceived => FlutterBluePlusPlatform.instance.onDescriptorRead
+  Stream<List<int>> get onValueReceived => _values(FlutterBluePlusPlatform.instance.onDescriptorRead);
+
+  Stream<List<int>> _values(Stream<BmDescriptorData> source) => source
       .where((p) =>
           p.remoteId == remoteId &&
           p.primaryServiceUuid == primaryServiceUuid &&
@@ -95,7 +89,7 @@ class BluetoothDescriptor {
           p.characteristicUuid == characteristicUuid &&
           p.instanceId == instanceId &&
           p.descriptorUuid == descriptorUuid &&
-          p.success == true)
+          p.success)
       .map((p) => p.value);
 
   /// Retrieves the value of a specified descriptor

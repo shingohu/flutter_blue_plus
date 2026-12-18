@@ -43,6 +43,8 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 @property(nonatomic) NSMutableDictionary *servicesToDiscover;
 @property(nonatomic) NSMutableDictionary *characteristicsToDiscover;
 @property(nonatomic) NSMutableDictionary *discoveryErrors;
+// Object identity distinguishes duplicate UUIDs within the same discovery.
+@property(nonatomic) NSMutableDictionary<NSUUID *, NSMapTable<CBCharacteristic *, NSNumber *> *> *instanceIds;
 @property(nonatomic) NSMutableDictionary *didWriteWithoutResponse;
 @property(nonatomic) NSMutableDictionary *peripheralMtu;
 // Consecutive checkForMtuChangesCallback ticks each peripheral's MTU has been unchanged, keyed by
@@ -70,6 +72,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     instance.currentlyConnectingPeripherals = [NSMutableDictionary new];
     instance.servicesToDiscover = [NSMutableDictionary new];
     instance.characteristicsToDiscover = [NSMutableDictionary new];
+    instance.instanceIds = [NSMutableDictionary new];
     instance.discoveryErrors = [NSMutableDictionary new];
     instance.didWriteWithoutResponse = [NSMutableDictionary new];
     instance.peripheralMtu = [NSMutableDictionary new];
@@ -441,6 +444,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
                 return;
             }
 
+            [self.instanceIds removeObjectForKey:peripheral.identifier];
             // Reset discovery tracking for this peripheral only.
             [self clearPendingDiscoveryForRemoteId:remoteId];
 
@@ -863,23 +867,24 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
                                    serviceUuid:(NSString *)serviceUuid
 {
     NSMutableArray<CBService *> *matches = [NSMutableArray new];
-    bool isSecondaryService = primaryServiceUuid != nil;
+    CBUUID *wanted = [CBUUID UUIDWithString:serviceUuid];
 
-    if (!isSecondaryService) {
+    if (!primaryServiceUuid) {
         for (CBService *service in [peripheral services]) {
-            if ([service.UUID isEqual:[CBUUID UUIDWithString:serviceUuid]]) {
+            if ([service.UUID isEqual:wanted]) {
                 [matches addObject:service];
             }
         }
         return matches;
     }
 
+    CBUUID *owner = [CBUUID UUIDWithString:primaryServiceUuid];
     for (CBService *primary in [peripheral services]) {
-        if (![primary.UUID isEqual:[CBUUID UUIDWithString:primaryServiceUuid]]) {
+        if (![primary.UUID isEqual:owner]) {
             continue;
         }
         for (CBService *secondary in [primary includedServices]) {
-            if ([secondary.UUID isEqual:[CBUUID UUIDWithString:serviceUuid]]) {
+            if ([secondary.UUID isEqual:wanted]) {
                 [matches addObject:secondary];
             }
         }
@@ -892,6 +897,9 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
               characteristic:(CBCharacteristic *)characteristic
               primaryService:(CBService *)primaryService
 {
+    NSNumber *cached = [self.instanceIds[peripheral.identifier] objectForKey:characteristic];
+    if (cached) return cached;
+
     CBService *service = characteristic.service;
     if (!service) return @(0);
 
@@ -1087,6 +1095,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 
     [self.servicesToDiscover removeAllObjects];
     [self.characteristicsToDiscover removeAllObjects];
+    [self.instanceIds removeAllObjects];
     [self.discoveryErrors removeAllObjects];
     [self.didWriteWithoutResponse removeAllObjects];
     [self.peripheralMtu removeAllObjects];
@@ -1170,6 +1179,12 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     NSError *error = self.discoveryErrors[remoteId];
     [self clearPendingDiscoveryForRemoteId:remoteId];
 
+    [self.instanceIds removeObjectForKey:peripheral.identifier];
+    if (!error && self.connectedPeripherals[remoteId] == peripheral) {
+        self.instanceIds[peripheral.identifier] = [NSMapTable
+            mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+            valueOptions:NSPointerFunctionsStrongMemory];
+    }
     NSMutableArray *services = [NSMutableArray new];
     for (CBService *s in [peripheral services])
     {
@@ -1519,6 +1534,7 @@ static const int kMtuSettledTicks = 20;
     NSString* remoteId = [[peripheral identifier] UUIDString];
 
     // remember the connected peripherals of *this app*
+    [self.instanceIds removeObjectForKey:peripheral.identifier];
     [self.connectedPeripherals removeObjectForKey:remoteId];
 
     if (self.connectedPeripherals.count == 0) {
@@ -1973,6 +1989,7 @@ didDiscoverCharacteristicsForService:(CBService *)service
     didModifyServices:(NSArray<CBService *> *)invalidatedServices
 {
     Log(LDEBUG, @"didModifyServices");
+    [self.instanceIds removeObjectForKey:peripheral.identifier];
 
     NSDictionary* result = [self bmBluetoothDevice:peripheral];
 
@@ -2209,6 +2226,8 @@ didDiscoverCharacteristicsForService:(CBService *)service
     NSNumber *instanceId = [self getInstanceId:peripheral
                                       characteristic:characteristic
                                       primaryService:primaryService];
+
+    [self.instanceIds[peripheral.identifier] setObject:instanceId forKey:characteristic];
 
     // descriptors
     NSMutableArray *descriptors = [NSMutableArray new];

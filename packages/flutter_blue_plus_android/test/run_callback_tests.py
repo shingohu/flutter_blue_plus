@@ -23,6 +23,8 @@ def method(signature):
     return source[start:end]
 
 callback = "\n".join(method(signature) for signature in [
+    "private boolean isDuplicateAdvertisement(",
+    "public void onServiceChanged(BluetoothGatt gatt)",
     "public void onCharacteristicWrite(BluetoothGatt gatt,",
     "public void onMtuChanged(BluetoothGatt gatt,",
     "public void onReadRemoteRssi(BluetoothGatt gatt,",
@@ -45,6 +47,9 @@ public class AndroidReviewProbe {
         String getUuid() { return "2a19"; }
         BluetoothGattService getService() { return new BluetoothGattService(); }
     }
+    final Map<String, byte[]> mAdvSeen = new HashMap<>();
+    static final byte[] EMPTY_ADV = new byte[0];
+    final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, Integer>> mInstanceIds = new IdentityHashMap<>();
     final Map<String, BluetoothGatt> mConnectedDevices = new HashMap<>();
     final Map<String, byte[]> mWriteChr = new HashMap<>();
     final Map<String, Integer> mMtu = new HashMap<>();
@@ -72,6 +77,20 @@ public class AndroidReviewProbe {
         AndroidReviewProbe probe = new AndroidReviewProbe();
         BluetoothGatt oldGatt = new BluetoothGatt(), nextGatt = new BluetoothGatt();
         probe.mConnectedDevices.put("device", nextGatt);
+        byte[] adv = {1};
+        if (probe.isDuplicateAdvertisement("device", adv) ||
+            !probe.isDuplicateAdvertisement("device", new byte[]{1}) ||
+            probe.isDuplicateAdvertisement("other", adv)) throw new AssertionError("Advertisement equality");
+        adv[0] = 2;
+        if (probe.isDuplicateAdvertisement("device", adv) ||
+            probe.isDuplicateAdvertisement("device", null) ||
+            !probe.isDuplicateAdvertisement("device", new byte[0])) throw new AssertionError("Advertisement snapshot");
+
+        probe.mInstanceIds.put(nextGatt, new IdentityHashMap<>());
+        probe.onServiceChanged(oldGatt);
+        if (!probe.mInstanceIds.containsKey(nextGatt)) throw new AssertionError("Obsolete reset");
+        probe.onServiceChanged(nextGatt);
+        if (!probe.mInstanceIds.isEmpty()) throw new AssertionError("Service change must expire instance IDs");
         String key = "device::180f:2a19:0";
         probe.mWriteChr.put(key, new byte[] { 2 }); // New connection's pending write.
         probe.onCharacteristicWrite(oldGatt, new BluetoothGattCharacteristic(), 0);

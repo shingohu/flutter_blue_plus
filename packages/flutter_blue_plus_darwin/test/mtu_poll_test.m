@@ -17,6 +17,8 @@ static void expect(BOOL condition, NSString *message)
 
 @interface TestPeripheral : NSObject<NSCopying>
 @property(nonatomic) NSUUID *identifier;
+@property(nonatomic) NSString *name;
+@property(nonatomic) NSArray *services;
 @property(nonatomic) CBPeripheralState state;
 @property(nonatomic) id delegate;
 @property(nonatomic) int mtu;
@@ -58,6 +60,7 @@ static TestPlugin *makePlugin(void)
     plugin.peripheralMtuStableTicks = [NSMutableDictionary new];
     plugin.servicesToDiscover = [NSMutableDictionary new];
     plugin.characteristicsToDiscover = [NSMutableDictionary new];
+    plugin.instanceIds = [NSMutableDictionary new];
     plugin.discoveryErrors = [NSMutableDictionary new];
     plugin.didWriteWithoutResponse = [NSMutableDictionary new];
     plugin.writeChrs = [NSMutableDictionary new];
@@ -164,12 +167,37 @@ static void testAdapterOff(void)
     puts("PASS: adapter shutdown");
 }
 
+static void testInstanceIdCache(void)
+{
+    TestPlugin *plugin = makePlugin();
+    TestPeripheral *p = connectPeripheral(plugin, 23);
+    CBPeripheral *peripheral = (CBPeripheral *)p;
+    [plugin completeDiscoveryIfReady:peripheral];
+    NSMapTable *cache = plugin.instanceIds[p.identifier];
+    expect(cache != nil, @"successful discovery creates the identity index");
+    CBMutableCharacteristic *a = [[CBMutableCharacteristic alloc] initWithType:[CBUUID UUIDWithString:@"2a19"]
+        properties:CBCharacteristicPropertyRead value:nil permissions:CBAttributePermissionsReadable];
+    CBMutableCharacteristic *b = [[CBMutableCharacteristic alloc] initWithType:a.UUID
+        properties:CBCharacteristicPropertyRead value:nil permissions:CBAttributePermissionsReadable];
+    [cache setObject:@7 forKey:a];
+    expect([[plugin getInstanceId:peripheral characteristic:a primaryService:nil] intValue] == 7,
+           @"the same object should reuse its instance ID");
+    expect([cache objectForKey:b] == nil, @"duplicate UUIDs must not alias");
+    [plugin peripheral:peripheral didModifyServices:@[]];
+    expect(!plugin.instanceIds[p.identifier], @"modified services expire the index");
+    [plugin completeDiscoveryIfReady:peripheral];
+    disconnectPeripheral(plugin, p);
+    expect(!plugin.instanceIds[p.identifier], @"disconnect expires the index");
+    puts("PASS: characteristic identity and cache invalidation");
+}
+
 int main(void)
 {
     @autoreleasepool {
         testDelayedNegotiation();
         testMultipleConnectionsAndReconnect();
         testAdapterOff();
+        testInstanceIdCache();
     }
     return 0;
 }

@@ -228,3 +228,73 @@ test('characteristic writes retain typed subview bytes, failure replies and queu
   assert.deepEqual(Array.from(f.events[0].data.get('value')), [1, 2]);
   assert.equal(f.plugin.gattCache.writeChrMap.size, 0);
 });
+
+test('scan drops duplicates before parsing and coalesces empty name lookups', async () => {
+  const f = fixture();
+  const scan = new (f.load('./BleScanManager').default)(f.plugin);
+  const item = {deviceId: 'x', deviceName: '', data: new Uint8Array([2, 1, 6]).buffer, rssi: -50};
+  let created = 0, closed = 0, formatted = 0;
+  const hex = f.load('./HexUtil').default;
+  const format = hex.formatHexString;
+  hex.formatHexString = bytes => { formatted++; return format.call(hex, bytes); };
+  f.load('@kit.ConnectivityKit').ble.createGattClientDevice = () => {
+    created++;
+    return {getDeviceName: async () => '', close: () => { closed++; }};
+  };
+  scan.isScanning = true;
+  for (let i = 0; i < 100; i++) await scan.onScanResult([item]);
+  assert.deepEqual([formatted, created, closed, f.events.length], [1, 1, 1, 1]);
+  scan.resetScan();
+  scan.isScanning = true;
+  scan.scanFiltersMap = new Map([['continuous_updates', true], ['continuous_divisor', 10]]);
+  await Promise.all(Array.from({length: 100}, () => scan.onScanResult([item])));
+  await scan.onScanResult([item]);
+  assert.deepEqual([formatted, created, closed, f.events.length], [12, 2, 2, 12]);
+  scan.retryNameAfter.set('x', 0);
+  for (let i = 0; i < 10; i++) await scan.onScanResult([item]);
+  assert.equal(created, 3);
+});
+
+test('late name queries cannot replace an advertised name or emit into the next scan', async () => {
+  const f = fixture();
+  const scan = new (f.load('./BleScanManager').default)(f.plugin);
+  const item = {deviceId: 'x', deviceName: '', data: new Uint8Array([2, 1, 6]).buffer, rssi: -50};
+  const gate = deferred();
+  f.load('@kit.ConnectivityKit').ble.createGattClientDevice = () => ({
+    getDeviceName: () => gate.promise, close() {}
+  });
+  scan.isScanning = true;
+  scan.scanFiltersMap.set('continuous_updates', true);
+  const first = scan.onScanResult([item]);
+  await scan.onScanResult([{...item, deviceName:'current'}]);
+  gate.resolve('old');
+  await first;
+  assert.equal(f.events.length, 2);
+  assert.equal(f.events[1].data.get('advertisements')[0].get('platform_name'), 'current');
+  const next = scan.onScanResult([{...item, deviceId: 'y'}]);
+  scan.resetScan();
+  scan.isScanning = true;
+  await next;
+  assert.equal(f.events.length, 2);
+  assert.equal(scan.nameSeenMap.size, 0);
+});
+
+test('notification identity lookup is shared by handle only within a service revision', async () => {
+  const f = fixture();
+  const shared = f.load('./BleGattShared').default;
+  const lookup = shared.getPrimaryService;
+  let count = 0;
+  shared.getPrimaryService = (...args) => { count++; return lookup(...args); };
+  f.plugin.gattCache.deviceServicesMap.set('device', f.services);
+  f.plugin.notifyManager.registerCharacteristicChangeCallback('device', f.gatt);
+  const callback = f.callbacks.get('BLECharacteristicChange');
+  for (let i = 0; i < 100; i++) await callback({...f.characteristic});
+  assert.equal(count, 1);
+  assert.equal(f.events.length, 100);
+  f.plugin.gattCache.invalidateServices('device');
+  f.plugin.gattCache.deviceServicesMap.set('device', [{...f.services[0],
+    characteristics: [f.characteristic, {...f.characteristic, characteristicValueHandle: 15}]}]);
+  await callback({...f.characteristic});
+  assert.equal(count, 2);
+  assert.equal(f.events.at(-1).data.get('instance_id'), 7);
+});

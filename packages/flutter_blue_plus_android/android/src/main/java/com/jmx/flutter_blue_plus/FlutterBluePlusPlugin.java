@@ -41,6 +41,7 @@ import android.util.SparseArray;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -113,7 +114,10 @@ public class FlutterBluePlusPlugin implements
     private final Map<String, BluetoothGatt> mAutoConnected = new ConcurrentHashMap<>();
     private final Map<String, byte[]> mWriteChr = new ConcurrentHashMap<>();
     private final Map<String, byte[]> mWriteDesc = new ConcurrentHashMap<>();
-    private final Map<String, String> mAdvSeen = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> mAdvSeen = new ConcurrentHashMap<>();
+    private static final byte[] EMPTY_ADV = new byte[0];
+    // Only populated from a completed discovery, under mMethodCallMutex.
+    private final Map<BluetoothGatt, Map<BluetoothGattCharacteristic, Integer>> mInstanceIds = new ConcurrentHashMap<>();
     private final Map<String, Integer> mScanCounts = new ConcurrentHashMap<>();
     private HashMap<String, Object> mScanFilters = new HashMap<String, Object>();
 
@@ -140,12 +144,12 @@ public class FlutterBluePlusPlugin implements
         if (s.length() == 4)
         {
             // 16-bit uuid
-            return String.format("0000%s-0000-1000-8000-00805f9b34fb", s).toLowerCase();
+            return "0000" + s.toLowerCase() + "-0000-1000-8000-00805f9b34fb";
         }
         else if (s.length() == 8)
         {
             // 32-bit uuid
-            return String.format("%s-0000-1000-8000-00805f9b34fb", s).toLowerCase();
+            return s.toLowerCase() + "-0000-1000-8000-00805f9b34fb";
         }
         else
         {
@@ -853,6 +857,7 @@ public class FlutterBluePlusPlugin implements
                     }
 
                     // discover services
+                    mInstanceIds.remove(gatt);
                     if(gatt.discoverServices() == false) {
                         result.error("discoverServices", "gatt.discoverServices() returned false", null);
                         break;
@@ -1475,6 +1480,7 @@ public class FlutterBluePlusPlugin implements
                         break;
                     }
 
+                    mInstanceIds.remove(gatt);
                     refreshMethod.invoke(gatt);
 
                     result.success(true);
@@ -1673,11 +1679,12 @@ public class FlutterBluePlusPlugin implements
         String serviceUuid)
     {
         List<BluetoothGattService> matches = new ArrayList<>();
-        boolean isSecondaryService = primaryServiceUuid != null;
+        String wanted = uuid128(serviceUuid);
+        String owner = primaryServiceUuid == null ? null : uuid128(primaryServiceUuid);
 
-        if (!isSecondaryService) {
+        if (owner == null) {
             for (BluetoothGattService service : gatt.getServices()) {
-                if (uuid128(service.getUuid()).equals(uuid128(serviceUuid))) {
+                if (uuid128(service.getUuid()).equals(wanted)) {
                     matches.add(service);
                 }
             }
@@ -1685,11 +1692,11 @@ public class FlutterBluePlusPlugin implements
         }
 
         for (BluetoothGattService primary : gatt.getServices()) {
-            if (!uuid128(primary.getUuid()).equals(uuid128(primaryServiceUuid))) {
+            if (!uuid128(primary.getUuid()).equals(owner)) {
                 continue;
             }
             for (BluetoothGattService secondary : primary.getIncludedServices()) {
-                if (uuid128(secondary.getUuid()).equals(uuid128(serviceUuid))) {
+                if (uuid128(secondary.getUuid()).equals(wanted)) {
                     matches.add(secondary);
                 }
             }
@@ -1698,12 +1705,11 @@ public class FlutterBluePlusPlugin implements
         return matches;
     }
 
-    private int getInstanceId(BluetoothGatt gatt, BluetoothGattCharacteristic target) {
-        return getInstanceId(gatt, target, getPrimaryService(gatt, target));
-    }
-
     private int getInstanceId(BluetoothGatt gatt, BluetoothGattCharacteristic target,
                               BluetoothGattService primaryService) {
+        Map<BluetoothGattCharacteristic, Integer> ids = mInstanceIds.get(gatt);
+        Integer cached = ids == null ? null : ids.get(target);
+        if (cached != null) return cached;
         BluetoothGattService service = target.getService();
         if (service == null) return 0;
 
@@ -1884,6 +1890,7 @@ public class FlutterBluePlusPlugin implements
             }
         }
 
+        mInstanceIds.clear();
         mConnectedDevices.clear();
         mCurrentlyConnectingDevices.clear();
         mBondingDevices.clear();
@@ -2176,12 +2183,8 @@ public class FlutterBluePlusPlugin implements
 
                     // filter duplicates
                     if (continuousUpdates == false) {
-                        String advHex = scanRecord != null ? bytesToHex(scanRecord.getBytes()) : "";
-                        String previousAdv = mAdvSeen.put(remoteId, advHex);
-                        boolean isDuplicate = advHex.equals(previousAdv);
-                        if (isDuplicate) {
-                            return;
-                        }
+                        byte[] bytes = scanRecord != null ? scanRecord.getBytes() : null;
+                        if (isDuplicateAdvertisement(remoteId, bytes)) return;
                     }
 
                     // filter keywords
@@ -2337,6 +2340,7 @@ public class FlutterBluePlusPlugin implements
                 if(newState == BluetoothProfile.STATE_DISCONNECTED) {
 
                     // remove from connected devices
+                    mInstanceIds.remove(gatt);
                     mConnectedDevices.remove(remoteId);
 
                     // remove from currently connecting devices
@@ -2377,6 +2381,8 @@ public class FlutterBluePlusPlugin implements
         {
             runWithCurrentGatt(gatt, () -> {
                 LogLevel level = status == 0 ? LogLevel.DEBUG : LogLevel.ERROR;
+                mInstanceIds.remove(gatt);
+                if (status == BluetoothGatt.GATT_SUCCESS) mInstanceIds.put(gatt, new IdentityHashMap<>());
                 log(level, "onServicesDiscovered:");
                 log(level, "  count: " + gatt.getServices().size());
                 log(level, "  status: " + status + gattErrorString(status));
@@ -2401,6 +2407,11 @@ public class FlutterBluePlusPlugin implements
             });
         }
 
+        @Override
+        public void onServiceChanged(BluetoothGatt gatt) {
+            runWithCurrentGatt(gatt, () -> mInstanceIds.remove(gatt));
+        }
+
         // called for both notifications & reads
         public void onCharacteristicReceived(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value, int status)
         {
@@ -2414,6 +2425,7 @@ public class FlutterBluePlusPlugin implements
 
                     // Service Changed 0x2A05
                     if (characteristicUuid.equals("2a05")) {
+                        mInstanceIds.remove(gatt);
                         HashMap<String, Object> response = bmBluetoothDevice(gatt.getDevice());
                         invokeMethodUIThread("OnServicesReset", response, gatt);
                     }
@@ -2463,7 +2475,6 @@ public class FlutterBluePlusPlugin implements
                 log(level, "onCharacteristicRead:");
                 log(level, "  chr: " + uuidStr(characteristic.getUuid()));
                 log(level, "  status: " + gattErrorString(status) + " (" + status + ")");
-                log(level, "  instanceId: " + getInstanceId(gatt, characteristic));
             }
             onCharacteristicReceived(gatt, characteristic, value, status);
         }
@@ -2835,7 +2846,10 @@ public class FlutterBluePlusPlugin implements
         }
         map.put("service_uuid", uuidStr(characteristic.getService().getUuid()));
         map.put("characteristic_uuid", uuidStr(characteristic.getUuid()));
-        map.put("instance_id", getInstanceId(gatt, characteristic, primaryService));
+        int instanceId = getInstanceId(gatt, characteristic, primaryService);
+        Map<BluetoothGattCharacteristic, Integer> ids = mInstanceIds.get(gatt);
+        if (ids != null) ids.put(characteristic, instanceId);
+        map.put("instance_id", instanceId);
         map.put("descriptors", descriptors);
         map.put("properties", bmCharacteristicProperties(characteristic.getProperties()));
         return map;
@@ -3016,6 +3030,13 @@ public class FlutterBluePlusPlugin implements
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private boolean isDuplicateAdvertisement(String remoteId, byte[] bytes) {
+        if (bytes == null) bytes = EMPTY_ADV;
+        if (Arrays.equals(bytes, mAdvSeen.get(remoteId))) return true;
+        mAdvSeen.put(remoteId, bytes.clone());
+        return false;
     }
 
     private static String bytesToHex(byte[] bytes) {

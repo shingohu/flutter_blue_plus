@@ -544,11 +544,6 @@ export default class BleConnectionManager {
     this.plugin.mtuManager.clearAll();
     this.plugin.notifyManager.clearAll();
     this.autoConnectedDevices.clear();
-    this.plugin.scanManager.advSeenMap.clear();
-    this.plugin.scanManager.scanCountsMap.clear();
-    this.plugin.scanManager.nameSeenMap.clear();
-    this.plugin.scanManager.scanFiltersMap.clear();
-    // 5) 复位扫描状态
-    this.plugin.scanManager.isScanning = false;
+    this.plugin.scanManager.resetScan();
   }
 }

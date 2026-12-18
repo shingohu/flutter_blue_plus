@@ -51,15 +51,14 @@ export default class BleScanManager {
   public isScanning: boolean = false;
   /** 当前扫描过滤参数（来自 Dart 端 BmStartScanArgs.toMap）。 */
   public scanFiltersMap: Map<string, ScanFiltersValue> = new Map();
-  /** 已见过的广播数据（remoteId -> advHex），用于非连续模式下重复抑制。 */
-  public advSeenMap: Map<string, string> = new Map();
-  /**
-   * 已解析的设备名缓存（remoteId -> name），避免连续扫描下无 localName 的设备
-   * 反复创建 GattClientDevice 读名。
-   */
-  public nameSeenMap: Map<string, string> = new Map();
+  private seenDevices: Set<string> = new Set();
+  private nameSeenMap: Map<string, string> = new Map();
+  private nameLookups: Map<string, Promise<string>> = new Map();
+  private retryNameAfter: Map<string, number> = new Map();
+  private scanGeneration: number = 0;
+  private static readonly NAME_RETRY_MS: number = 5000;
   /** 每个设备的扫描计数，用于连续模式下的除数降频。 */
-  public scanCountsMap: Map<string, number> = new Map();
+  private scanCountsMap: Map<string, number> = new Map();
 
   /**
    * 构造扫描管理器。
@@ -74,7 +73,7 @@ export default class BleScanManager {
    * 保证 ble.on/off 传引用时 this 不丢失。引擎分离后直接返回。
    */
   public onScanResult = async (data: ble.ScanResult[]) => {
-    if (this.plugin.isDetached) {
+    if (this.plugin.isDetached || !this.isScanning) {
       return;
     }
     await this.scanCallback(data);
@@ -102,11 +101,9 @@ export default class BleScanManager {
       }
       let filterArray: ble.ScanFilter[] = this.buildScanFilters(data);
       this.registerAndStartScan(data, filterArray);
-      // 标记扫描进行中，供 isScanningNow 状态查询与扫描去重使用；
-      // 在 stopScan/cleanup 复位为 false。
-      this.isScanning = true;
       result.success(true);
     } catch (err) {
+      this.resetScan();
       let error = err as BusinessError;
       BleUtils.log(hilog.LogLevel.ERROR,
         `startScan: Failed to start BLE scan, code=${error?.code}, msg=${error?.message}`);
@@ -134,12 +131,10 @@ export default class BleScanManager {
     } catch (e) {
       BleUtils.log(hilog.LogLevel.WARN, `registerAndStartScan: off BLEDeviceFind failed: ${JSON.stringify(e)}`);
     }
-    ble.on('BLEDeviceFind', this.onScanResult);
+    this.resetScan();
     this.scanFiltersMap = data;
-    // clear seen devices
-    this.advSeenMap.clear();
-    this.scanCountsMap.clear();
-    this.nameSeenMap.clear();
+    this.isScanning = true;
+    ble.on('BLEDeviceFind', this.onScanResult);
     if (filterArray.length == 0) {
       ble.startBLEScan(null, scanOption);
     } else {
@@ -261,12 +256,19 @@ export default class BleScanManager {
     } catch (e) {
       BleUtils.log(hilog.LogLevel.WARN, `stopScan: off BLEDeviceFind failed: ${JSON.stringify(e)}`);
     }
-    this.advSeenMap.clear();
+    this.resetScan();
+    result.success(true);
+  }
+
+  resetScan(): void {
+    this.isScanning = false;
+    this.scanGeneration++;
+    this.seenDevices.clear();
     this.scanCountsMap.clear();
     this.nameSeenMap.clear();
-    this.scanFiltersMap.clear();
-    this.isScanning = false;
-    result.success(true);
+    this.nameLookups.clear();
+    this.retryNameAfter.clear();
+    this.scanFiltersMap = new Map();
   }
 
   /**
@@ -277,17 +279,17 @@ export default class BleScanManager {
    */
   async scanCallback(data: ble.ScanResult[]): Promise<void> {
     try {
+      if (data.length === 0) return;
+      const generation = this.scanGeneration;
       let item = data[0];
       let remoteId: string = item.deviceId;
+      if (this.shouldSuppressScanResult(remoteId)) return;
       let scanData: Uint8Array = new Uint8Array(item.data);
       let advHex: string = HexUtil.formatHexString(scanData);
       if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
         BleUtils.log(hilog.LogLevel.DEBUG,
           `scanCallback: deviceId=${remoteId}, deviceName='${item.deviceName}', rssi=${item.rssi}, ` +
           `connectable=${item.connectable}, dataLen=${scanData.length}`);
-      }
-      if (this.shouldSuppressScanResult(remoteId, advHex)) {
-        return;
       }
       let device: BleDevice =
         new BleDevice({
@@ -306,6 +308,7 @@ export default class BleScanManager {
           `flags='${advDataSource.flags}', appearance=${advDataSource.appearance}`);
       }
       let deviceName: string = await this.resolveDeviceName(device, item.deviceName, advDataSource);
+      if (generation !== this.scanGeneration || this.plugin.isDetached) return;
       device.setName(deviceName);
       if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
         BleUtils.log(hilog.LogLevel.DEBUG,
@@ -329,20 +332,19 @@ export default class BleScanManager {
    * 判断本次扫描结果是否应被抑制（不上报）。
    * 非连续模式: 按 remoteId 去重, 同一设备仅上报首次广播；连续模式: 按 divisor 除数降频。
    * @param remoteId - 设备 ID
-   * @param advHex - 广播十六进制串（非连续模式下缓存）
    * @returns true 表示丢弃本次结果
    */
-  private shouldSuppressScanResult(remoteId: string, advHex: string): boolean {
+  private shouldSuppressScanResult(remoteId: string): boolean {
     // continuous_updates 缺失（Dart 未传）时默认 false（非连续模式），与 Dart 端默认值一致。
     // 避免 undefined as boolean == false 求值为 false 而误入连续模式
     // （导致非连续扫描下每帧重复上报）。
     let continuousUpdates: boolean = (this.scanFiltersMap.get('continuous_updates') as boolean) ?? false;
     // 非连续模式: 按 remoteId 去重, 同一设备仅上报首次广播, 避免重复刷屏。
     if (!continuousUpdates) {
-      if (this.advSeenMap.has(remoteId)) {
+      if (this.seenDevices.has(remoteId)) {
         return true;
       }
-      this.advSeenMap.set(remoteId, advHex);
+      this.seenDevices.add(remoteId);
       return false;
     }
     // 连续模式: 按 divisor 除数降频, 仅 count 整除 divisor 时上报, 否则丢弃本次。
@@ -389,40 +391,29 @@ export default class BleScanManager {
   private async resolveDeviceName(device: BleDevice, scanDeviceName: string,
     advDataSource: AdvData): Promise<string> {
     let remoteId: string = device.getMac();
-    // 优先级 1: OHOS 栈已解析的 deviceName（含 Scan Response 中的名称）
-    let deviceName: string = scanDeviceName || '';
-    if (deviceName !== '') {
-      if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
-        BleUtils.log(hilog.LogLevel.DEBUG,
-          `resolveDeviceName: using scanDeviceName='${deviceName}' for ${remoteId}`);
-      }
-      this.nameSeenMap.set(remoteId, deviceName);
-      return deviceName;
+    const advertised = scanDeviceName || advDataSource.localName || '';
+    if (advertised !== '') {
+      this.nameSeenMap.set(remoteId, advertised);
+      this.retryNameAfter.delete(remoteId);
+      return advertised;
     }
-    // 优先级 2: 广播 AD type 0x08/0x09 解析的 localName
-    deviceName = advDataSource.localName || '';
-    if (deviceName !== '') {
-      if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
-        BleUtils.log(hilog.LogLevel.DEBUG,
-          `resolveDeviceName: using advLocalName='${deviceName}' for ${remoteId}`);
-      }
-      this.nameSeenMap.set(remoteId, deviceName);
-      return deviceName;
+    const cached = this.nameSeenMap.get(remoteId);
+    if (cached !== undefined) return cached;
+    if ((this.retryNameAfter.get(remoteId) ?? 0) > Date.now()) return '';
+
+    const pending = this.nameLookups.get(remoteId);
+    if (pending !== undefined) return pending;
+    const lookup = this.queryDeviceName(remoteId, this.scanGeneration);
+    this.nameLookups.set(remoteId, lookup);
+    try {
+      return await lookup;
+    } finally {
+      if (this.nameLookups.get(remoteId) === lookup) this.nameLookups.delete(remoteId);
     }
-    // 优先级 3: nameSeenMap 缓存
-    let cached: string | undefined = this.nameSeenMap.get(remoteId);
-    if (cached != null && cached !== '') {
-      if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
-        BleUtils.log(hilog.LogLevel.DEBUG,
-          `resolveDeviceName: using cachedName='${cached}' for ${remoteId}`);
-      }
-      return cached;
-    }
-    // 优先级 4: 临时创建 GattClientDevice 读取
-    if (BleUtils.isLoggable(hilog.LogLevel.DEBUG)) {
-      BleUtils.log(hilog.LogLevel.DEBUG,
-        `resolveDeviceName: no name from scan/adv/cache, creating GattClient for ${remoteId}`);
-    }
+  }
+
+  private async queryDeviceName(remoteId: string, generation: number): Promise<string> {
+    let deviceName = '';
     let gattClient: ble.GattClientDevice | null = null;
     try {
       gattClient = ble.createGattClientDevice(remoteId);
@@ -445,8 +436,15 @@ export default class BleScanManager {
         }
       }
     }
-    // 缓存本次解析结果（含空串），后续该设备广播直接复用，不再创建 GattClientDevice。
-    this.nameSeenMap.set(remoteId, deviceName);
+    if (generation !== this.scanGeneration) return '';
+    // A newer advertisement takes precedence over a slow name lookup.
+    const advertised = this.nameSeenMap.get(remoteId);
+    if (advertised !== undefined) return advertised;
+    if (deviceName) {
+      this.nameSeenMap.set(remoteId, deviceName);
+    } else {
+      this.retryNameAfter.set(remoteId, Date.now() + BleScanManager.NAME_RETRY_MS);
+    }
     return deviceName;
   }
 
