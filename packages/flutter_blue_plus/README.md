@@ -90,7 +90,7 @@ same repository ref. Use the app-facing package as the only direct dependency:
 flutter_blue_plus:
   git:
     url: https://github.com/shingohu/flutter_blue_plus.git
-    ref: codex/ble-binary-v2
+    ref: 2.1.0
     path: packages/flutter_blue_plus
 ```
 
